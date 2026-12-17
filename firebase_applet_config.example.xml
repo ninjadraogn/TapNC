@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <!-- Copy this file to app/src/main/res/values/firebase_applet_config.xml and replace with your Firebase project values -->
+    <string name="firestore_database_id" translatable="false">(default)</string>
+    <string name="recaptcha_site_key" translatable="false">YOUR_RECAPTCHA_SITE_KEY</string>
+</resources>

@@ -1,0 +1,193 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything not explicitly permitted.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Shared Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Validation Blueprints ---
+    function isValidRoutine(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.room is string && data.room.size() >= 1 && data.room.size() <= 40 &&
+             data.iconKey is string && data.iconKey.size() >= 1 && data.iconKey.size() <= 32 &&
+             data.actions is list && data.actions.size() <= 12 &&
+             (data.actions.size() == 0 || data.actions[0] is map) &&
+             data.compactJson is string && data.compactJson.size() >= 2 && data.compactJson.size() <= 1024 &&
+             data.estimatedBytes is int && data.estimatedBytes >= 0 && data.estimatedBytes <= 4096 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             (!('description' in data) || (data.description is string && data.description.size() <= 240)) &&
+             (!('lastTriggeredAt' in data) || isValidTimestamp(data.lastTriggeredAt));
+    }
+
+    function isValidNfcTagRecord(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+             data.tagUid is string && data.tagUid.size() >= 2 && data.tagUid.size() <= 64 &&
+             data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+             data.chipType is string && data.chipType.size() >= 1 && data.chipType.size() <= 40 &&
+             data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 1024 &&
+             data.payloadBytes is int && data.payloadBytes >= 0 && data.payloadBytes <= 4096 &&
+             data.maxCapacityBytes is int && data.maxCapacityBytes >= 48 && data.maxCapacityBytes <= 8192 &&
+             data.lockState is string && data.lockState.size() <= 24 &&
+             data.lockState in ['WRITABLE', 'PASSWORD_PROTECTED', 'PERMANENTLY_LOCKED'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt) &&
+             (!('room' in data) || (data.room is string && data.room.size() <= 40)) &&
+             (!('routineId' in data) || (data.routineId is string && data.routineId.size() >= 1 && data.routineId.size() <= 128)) &&
+             (!('lastWrittenAt' in data) || isValidTimestamp(data.lastWrittenAt)) &&
+             (!('lastTappedAt' in data) || isValidTimestamp(data.lastTappedAt));
+    }
+
+    function isValidExecutionLog(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId.size() <= 128 &&
+             data.routineName is string && data.routineName.size() >= 1 && data.routineName.size() <= 80 &&
+             data.triggerSource is string && data.triggerSource.size() <= 20 &&
+             data.triggerSource in ['NFC_TAP', 'MANUAL_RUN', 'WRITE_VERIFY'] &&
+             data.status is string && data.status.size() <= 16 &&
+             data.status in ['SUCCESS', 'PARTIAL', 'FAILED'] &&
+             data.stepSummary is string && data.stepSummary.size() <= 500 &&
+             isValidTimestamp(data.executedAt) &&
+             (!('tagUid' in data) || (data.tagUid is string && data.tagUid.size() <= 64)) &&
+             (!('routineId' in data) || (data.routineId is string && data.routineId.size() <= 128)) &&
+             (!('errorDetail' in data) || (data.errorDetail is string && data.errorDetail.size() <= 400));
+    }
+
+    // --- Per-User Subcollections ---
+    match /users/{userId} {
+
+      // 1. Saved Smart Home Routines
+      match /routines/{routineId} {
+        allow get: if isOwner(userId) && isValidId(routineId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(routineId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'name', 'room', 'iconKey', 'actions',
+                           'compactJson', 'estimatedBytes', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'name', 'room', 'iconKey', 'description', 'actions',
+                           'compactJson', 'estimatedBytes', 'createdAt', 'updatedAt', 'lastTriggeredAt'
+                         ]) &&
+                         isValidRoutine(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(routineId) &&
+                         isValidRoutine(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Edit routine definition
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'name', 'room', 'iconKey', 'description', 'actions',
+                             'compactJson', 'estimatedBytes', 'updatedAt'
+                           ]) ||
+                           // Action: Record routine trigger timestamp
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'lastTriggeredAt', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(routineId);
+      }
+
+      // 2. Registered NTAG215 Physical Tags
+      match /tags/{tagId} {
+        allow get: if isOwner(userId) && isValidId(tagId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(tagId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'tagUid', 'label', 'chipType', 'payloadJson',
+                           'payloadBytes', 'maxCapacityBytes', 'lockState', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'tagUid', 'label', 'room', 'routineId', 'chipType',
+                           'payloadJson', 'payloadBytes', 'maxCapacityBytes', 'lockState',
+                           'createdAt', 'updatedAt', 'lastWrittenAt', 'lastTappedAt'
+                         ]) &&
+                         isValidNfcTagRecord(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(tagId) &&
+                         isValidNfcTagRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().tagUid == existing().tagUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Re-write payload or update lock state (blocked once PERMANENTLY_LOCKED)
+                           (
+                             existing().lockState != 'PERMANENTLY_LOCKED' &&
+                             incoming().diff(existing()).affectedKeys().hasOnly([
+                               'label', 'room', 'routineId', 'chipType', 'payloadJson',
+                               'payloadBytes', 'maxCapacityBytes', 'lockState',
+                               'lastWrittenAt', 'updatedAt'
+                             ])
+                           ) ||
+                           // Action: Record physical tag tap
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'lastTappedAt', 'updatedAt'
+                           ]) ||
+                           // Action: Rename or reassign room label (allowed even if tag hardware is locked)
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'label', 'room', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(tagId);
+      }
+
+      // 3. Append-Only Execution Logs
+      match /execution_logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(logId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'routineName', 'triggerSource', 'status',
+                           'stepSummary', 'executedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'routineName', 'routineId', 'tagUid',
+                           'triggerSource', 'status', 'stepSummary',
+                           'errorDetail', 'executedAt'
+                         ]) &&
+                         isValidExecutionLog(incoming(), userId);
+
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+    }
+  }
+}

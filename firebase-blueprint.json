@@ -1,0 +1,217 @@
+{
+  "entities": {
+    "Routine": {
+      "title": "Routine",
+      "description": "A user-defined smart home NFC automation routine containing Google Home links, webhooks, and Android device actions.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID matching request.auth.uid."
+        },
+        "name": {
+          "type": "string",
+          "description": "Human-readable name of the routine (1-80 chars)."
+        },
+        "room": {
+          "type": "string",
+          "description": "Smart home room or zone label (1-40 chars)."
+        },
+        "iconKey": {
+          "type": "string",
+          "description": "Icon identifier for the routine card (1-32 chars)."
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional brief routine summary (max 240 chars)."
+        },
+        "actions": {
+          "type": "array",
+          "description": "Bounded list (max 12) of structured action maps (Google Home link, HTTP webhook, or device action)."
+        },
+        "compactJson": {
+          "type": "string",
+          "description": "Minified custom JSON payload formatted for NTAG215 NDEF writing (2-1024 chars)."
+        },
+        "estimatedBytes": {
+          "type": "integer",
+          "description": "Calculated NDEF byte size including MIME header overhead."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when last updated."
+        },
+        "lastTriggeredAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp (FieldValue.serverTimestamp()) when last executed."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "room",
+        "iconKey",
+        "actions",
+        "compactJson",
+        "estimatedBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "NfcTagRecord": {
+      "title": "NfcTagRecord",
+      "description": "A registered physical NTAG215 tag synced across user devices with capacity telemetry and lock status.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID matching request.auth.uid."
+        },
+        "tagUid": {
+          "type": "string",
+          "description": "Hex-encoded NFC tag UID (e.g., 04:A1:B2:C3:D4:E5:80)."
+        },
+        "label": {
+          "type": "string",
+          "description": "User label for the physical tag placement (1-80 chars)."
+        },
+        "room": {
+          "type": "string",
+          "description": "Optional room placement label (max 40 chars)."
+        },
+        "routineId": {
+          "type": "string",
+          "description": "Optional linked Routine document ID."
+        },
+        "chipType": {
+          "type": "string",
+          "description": "Detected NFC chip identifier (e.g., NTAG215)."
+        },
+        "payloadJson": {
+          "type": "string",
+          "description": "Custom JSON payload written to the tag."
+        },
+        "payloadBytes": {
+          "type": "integer",
+          "description": "Exact NDEF byte size written to the tag."
+        },
+        "maxCapacityBytes": {
+          "type": "integer",
+          "description": "Usable NDEF byte capacity of the chip (504 for NTAG215)."
+        },
+        "lockState": {
+          "type": "string",
+          "enum": ["WRITABLE", "PASSWORD_PROTECTED", "PERMANENTLY_LOCKED"],
+          "description": "Current write-protection state of the physical tag."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when first registered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when last updated."
+        },
+        "lastWrittenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp (FieldValue.serverTimestamp()) of the most recent write."
+        },
+        "lastTappedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp (FieldValue.serverTimestamp()) of the most recent tap trigger."
+        }
+      },
+      "required": [
+        "userId",
+        "tagUid",
+        "label",
+        "chipType",
+        "payloadJson",
+        "payloadBytes",
+        "maxCapacityBytes",
+        "lockState",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExecutionLog": {
+      "title": "ExecutionLog",
+      "description": "Append-only execution record for NFC tag taps, manual test runs, and verified writes.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID matching request.auth.uid."
+        },
+        "routineName": {
+          "type": "string",
+          "description": "Display name of the executed routine or payload."
+        },
+        "routineId": {
+          "type": "string",
+          "description": "Optional ID of the executed routine."
+        },
+        "tagUid": {
+          "type": "string",
+          "description": "Optional UID of the physical NTAG215 tag."
+        },
+        "triggerSource": {
+          "type": "string",
+          "enum": ["NFC_TAP", "MANUAL_RUN", "WRITE_VERIFY"],
+          "description": "Source that initiated the execution."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["SUCCESS", "PARTIAL", "FAILED"],
+          "description": "Overall execution result."
+        },
+        "stepSummary": {
+          "type": "string",
+          "description": "Concise summary of executed steps and outcomes."
+        },
+        "errorDetail": {
+          "type": "string",
+          "description": "Optional error explanation when status is PARTIAL or FAILED."
+        },
+        "executedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when executed."
+        }
+      },
+      "required": [
+        "userId",
+        "routineName",
+        "triggerSource",
+        "status",
+        "stepSummary",
+        "executedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/routines/{routineId}": {
+      "schema": { "$ref": "#/entities/Routine" },
+      "description": "Per-user saved NFC smart home routines."
+    },
+    "/users/{userId}/tags/{tagId}": {
+      "schema": { "$ref": "#/entities/NfcTagRecord" },
+      "description": "Per-user registered NTAG215 physical tag records."
+    },
+    "/users/{userId}/execution_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ExecutionLog" },
+      "description": "Per-user append-only execution logs for tag taps and manual runs."
+    }
+  }
+}

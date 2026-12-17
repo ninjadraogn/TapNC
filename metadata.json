@@ -1,0 +1,6 @@
+{
+  "name": "TapNC",
+  "description": "NTAG215 NFC smart home automation console for reading, writing, validating, and locking custom JSON payloads with Google Home, webhook, and Gemini AI routines.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
