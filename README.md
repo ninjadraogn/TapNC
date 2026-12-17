@@ -77,7 +77,7 @@ See [SECURITY.md](SECURITY.md) for full details and vulnerability reporting inst
 ## Getting Started (Build from Source)
 
 ### Prerequisites
-- **Android Studio** (Ladybug or newer) with Android SDK 36 and **JDK 17**
+- **Android Studio** (Ladybug or newer) with Android SDK 36 and **JDK 21**
 - An Android device with **NFC hardware** (Android 7.0 / API 24+) and **NTAG215** tags for physical testing
 - *(Optional)* A **Firebase project** only if you want Google Sign-In, Cloud Firestore sync, and Built-in Firebase Gemini. TapNC builds and runs completely in **Local Mode** (with your own AI provider or local Ollama) without any Firebase setup.
 
