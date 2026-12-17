@@ -201,7 +201,7 @@ object KasaLanController {
             val hint = when {
                 e is SocketTimeoutException -> "Timed out reaching Kasa bulb at $host — verify your phone is on the same Wi-Fi and the bulb has power."
                 e.message?.contains("ECONNREFUSED", ignoreCase = true) == true ->
-                    "Connection refused by $host:9999 — confirm the bulb's IP in Light Wizard (Scan Wi-Fi) or check if it uses newer KLAP firmware."
+                    "Connection refused by $host:9999 — confirm the bulb's IP in Device Presets (Scan Wi-Fi) or check if it uses newer KLAP firmware."
                 else -> "Kasa LAN error ($host): ${e.localizedMessage ?: e::class.java.simpleName}"
             }
             KasaCommandResult(false, hint)

@@ -26,9 +26,11 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Nfc
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -62,11 +64,18 @@ import com.example.ui.components.ConsoleCard
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
+    onContinueLocalMode: () -> Unit,
     onOpenDebugLog: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManager = remember(context) {
+        try {
+            CredentialManager.create(context)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -223,14 +232,14 @@ fun AuthScreen(
                     Spacer(modifier = Modifier.height(12.dp))
                     FeatureHighlightRow(
                         icon = Icons.Rounded.CloudSync,
-                        title = "Multi-Device Cloud Sync",
-                        subtitle = "Sync routines, tag catalogs, and execution logs securely."
+                        title = "Local Mode or Cloud Sync",
+                        subtitle = "Run 100% offline without Google services, or optionally sync with Google."
                     )
                     Spacer(modifier = Modifier.height(12.dp))
                     FeatureHighlightRow(
                         icon = Icons.Rounded.AutoAwesome,
-                        title = "Gemini AI Routine Architect",
-                        subtitle = "Generate and fast-compress NTAG215 smart home payloads."
+                        title = "Bring Your Own AI",
+                        subtitle = "Use Built-in Gemini, OpenAI, Claude, OpenRouter, or a local Ollama server."
                     )
                 }
 
@@ -339,6 +348,42 @@ fun AuthScreen(
                         Text("Sign in with Google", style = MaterialTheme.typography.labelLarge)
                     }
                 }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                FilledTonalButton(
+                    onClick = {
+                        autoSignInJob?.cancel()
+                        signInJob?.cancel()
+                        onContinueLocalMode()
+                    },
+                    enabled = !isLoading,
+                    shape = MaterialTheme.shapes.medium,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                        contentColor = MaterialTheme.colorScheme.secondary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .testTag("local_offline_mode_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhoneAndroid,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Continue Without Google (Local Mode)", style = MaterialTheme.typography.labelLarge)
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Works on any Android phone or region — saves routines & tags locally with zero Google services.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center
+                )
 
                 if (isLoading) {
                     Spacer(modifier = Modifier.height(8.dp))

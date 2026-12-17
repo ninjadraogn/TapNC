@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Nfc
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -92,11 +93,14 @@ import com.example.automation.RoutineExecutor
 import com.example.automation.TagBehaviorMode
 import com.example.automation.TagRuntimePrefs
 import com.example.data.ExecutionStatus
+import com.example.data.LocalTapFlowRepository
 import com.example.data.RoutineActionData
+import com.example.data.TapFlowDataStore
 import com.example.data.TapFlowRepository
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
 import com.example.diagnostics.LogLevel
+import com.example.firebase.FirebaseAvailability
 import com.example.firebase.configureAppCheck
 import com.example.firebase.signOut
 import com.example.nfc.Ntag215Manager
@@ -106,6 +110,7 @@ import com.example.ui.TapFlowViewModel
 import com.example.ui.components.AmbientConsoleBackdrop
 import com.example.ui.components.NfcHardwareStatus
 import com.example.ui.components.TapFlowQuickGuideDialog
+import com.example.ui.screens.AiAndStorageSettingsDialog
 import com.example.ui.screens.AiAssistantScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.DebugLogBottomSheet
@@ -117,9 +122,7 @@ import com.example.ui.screens.NfcResultDialog
 import com.example.ui.screens.RoutinesScreen
 import com.example.ui.screens.WriteTagScreen
 import com.example.ui.theme.TapFlowTheme
-import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -305,7 +308,7 @@ class MainActivity : ComponentActivity() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(NfcAdapter.EXTRA_TAG)
         } ?: return null
-        if (tag.id == null || tag.id.isEmpty() || Ndef.get(tag) == null) return null
+        if (tag.id == null || tag.id.isEmpty()) return null
         return tag
     }
 
@@ -341,7 +344,10 @@ private fun TapFlowRootApp(
     onRefreshNfcReaderMode: () -> Unit,
     onReturnToBackground: () -> Unit
 ) {
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    val context = LocalContext.current
+    val runtimePrefs = remember(context) { TagRuntimePrefs(context.applicationContext) }
+    var currentUser by remember { mutableStateOf(FirebaseAvailability.currentUserOrNull()) }
+    var isLocalMode by remember { mutableStateOf(runtimePrefs.isLocalOfflineMode()) }
     var showDebugLogSheet by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -349,6 +355,10 @@ private fun TapFlowRootApp(
             val previousUid = currentUser?.uid
             val nextUser = auth.currentUser
             currentUser = nextUser
+            if (nextUser != null) {
+                runtimePrefs.setLocalOfflineMode(false)
+                isLocalMode = false
+            }
             if (previousUid != nextUser?.uid) {
                 if (nextUser != null) {
                     DebugLogStore.i(
@@ -361,15 +371,13 @@ private fun TapFlowRootApp(
                 }
             }
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+        val removeListener = FirebaseAvailability.addAuthStateListenerSafe(listener)
+        onDispose { removeListener?.invoke() }
     }
 
     if (showDebugLogSheet) {
         DebugLogBottomSheet(onDismiss = { showDebugLogSheet = false })
     }
-
-    val context = LocalContext.current
     val guestScope = rememberCoroutineScope()
     var guestReport by remember { mutableStateOf<RoutineExecutionReport?>(null) }
     var lastGuestPlan by remember { mutableStateOf<Triple<String, List<RoutineActionData>, String?>?>(null) }
@@ -411,11 +419,12 @@ private fun TapFlowRootApp(
     }
 
     val user = currentUser
-    // Guest Tap Mode: allow other Android phones with TapFlow installed to tap home stickers
-    // without Google Sign-In (zero Firestore access). Unrecognized or modified stickers always
+    val inGuestAuthScreen = (user == null && !isLocalMode)
+    // Guest Tap Mode: allow other Android phones with TapNC installed to tap home stickers
+    // while on the sign-in screen (zero Firestore access). Unrecognized or modified stickers always
     // require explicit user confirmation via UID + SHA-256 payload pinning before executing.
-    LaunchedEffect(nfcTagEvents, user == null) {
-        if (user != null) return@LaunchedEffect
+    LaunchedEffect(nfcTagEvents, inGuestAuthScreen) {
+        if (!inGuestAuthScreen) return@LaunchedEffect
         val appCtx = context.applicationContext
         val prefs = TagRuntimePrefs(appCtx)
 
@@ -538,22 +547,42 @@ private fun TapFlowRootApp(
         )
     }
 
-    if (user == null) {
+    if (inGuestAuthScreen) {
         AuthScreen(
-            onAuthSuccess = { currentUser = Firebase.auth.currentUser },
+            onAuthSuccess = {
+                runtimePrefs.setLocalOfflineMode(false)
+                isLocalMode = false
+                currentUser = FirebaseAvailability.currentUserOrNull()
+            },
+            onContinueLocalMode = {
+                runtimePrefs.setLocalOfflineMode(true)
+                isLocalMode = true
+                DebugLogStore.i(LogCategory.APP, "Entered Google-free Local On-Device Mode")
+            },
             onOpenDebugLog = { showDebugLogSheet = true }
         )
     } else {
-        val uid = user.uid
-        key(uid) {
-            AuthenticatedConsoleShell(
-                currentUserId = uid,
+        val sessionKey = if (isLocalMode || user == null) "local_device_mode" else "cloud_${user.uid}"
+        val activeLocalMode = (isLocalMode || user == null)
+        key(sessionKey) {
+            TapNcConsoleShell(
+                sessionKey = sessionKey,
+                isLocalMode = activeLocalMode,
+                signedInEmail = user?.email,
                 nfcTagEvents = nfcTagEvents,
                 nfcStatusFlow = nfcStatusFlow,
                 onOpenNfcSettings = onOpenNfcSettings,
                 onRefreshNfcReaderMode = onRefreshNfcReaderMode,
                 onReturnToBackground = onReturnToBackground,
-                onOpenDebugLog = { showDebugLogSheet = true }
+                onOpenDebugLog = { showDebugLogSheet = true },
+                onSwitchToLocalMode = {
+                    runtimePrefs.setLocalOfflineMode(true)
+                    isLocalMode = true
+                },
+                onSwitchToGoogleSignIn = {
+                    runtimePrefs.setLocalOfflineMode(false)
+                    isLocalMode = false
+                }
             )
         }
     }
@@ -561,26 +590,50 @@ private fun TapFlowRootApp(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AuthenticatedConsoleShell(
-    currentUserId: String,
+private fun TapNcConsoleShell(
+    sessionKey: String,
+    isLocalMode: Boolean,
+    signedInEmail: String?,
     nfcTagEvents: Flow<NfcTapEvent>,
     nfcStatusFlow: kotlinx.coroutines.flow.StateFlow<NfcHardwareStatus>,
     onOpenNfcSettings: () -> Unit,
     onRefreshNfcReaderMode: () -> Unit,
     onReturnToBackground: () -> Unit,
-    onOpenDebugLog: () -> Unit
+    onOpenDebugLog: () -> Unit,
+    onSwitchToLocalMode: () -> Unit,
+    onSwitchToGoogleSignIn: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManager = remember(context) {
+        try {
+            CredentialManager.create(context)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     val viewModel: TapFlowViewModel = viewModel(
-        key = currentUserId,
+        key = sessionKey,
         factory = viewModelFactory {
             initializer {
+                val dataStore: TapFlowDataStore = if (isLocalMode) {
+                    LocalTapFlowRepository.getInstance(context.applicationContext)
+                } else {
+                    try {
+                        TapFlowRepository(context.applicationContext)
+                    } catch (e: Throwable) {
+                        DebugLogStore.w(
+                            LogCategory.APP,
+                            "Firestore unavailable; falling back to Local On-Device Mode",
+                            e.message
+                        )
+                        LocalTapFlowRepository.getInstance(context.applicationContext)
+                    }
+                }
                 TapFlowViewModel(
                     appContext = context.applicationContext,
-                    repository = TapFlowRepository(context.applicationContext)
+                    repository = dataStore
                 )
             }
         }
@@ -588,6 +641,7 @@ private fun AuthenticatedConsoleShell(
 
     var currentTab by rememberSaveable { mutableStateOf(TapFlowTab.ROUTINES) }
     var showQuickGuide by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
 
     if (showQuickGuide) {
         TapFlowQuickGuideDialog(onDismiss = { showQuickGuide = false })
@@ -598,6 +652,7 @@ private fun AuthenticatedConsoleShell(
     }
 
     val nfcStatus by nfcStatusFlow.collectAsStateWithLifecycle()
+    val aiSettings by viewModel.aiSettings.collectAsStateWithLifecycle()
     val silentTapMode by viewModel.silentTapMode.collectAsStateWithLifecycle()
     val muteTapFeedback by viewModel.muteTapFeedback.collectAsStateWithLifecycle()
     val pendingTagTrust by viewModel.pendingTagTrust.collectAsStateWithLifecycle()
@@ -617,6 +672,26 @@ private fun AuthenticatedConsoleShell(
     val isDiagnosing by viewModel.isDiagnosing.collectAsStateWithLifecycle()
     val debugEntries by DebugLogStore.entries.collectAsStateWithLifecycle()
     val hasErrorLogs = remember(debugEntries) { debugEntries.any { it.level == LogLevel.ERROR } }
+
+    if (showSettingsDialog) {
+        AiAndStorageSettingsDialog(
+            isLocalMode = isLocalMode || !viewModel.isCloudSynced,
+            signedInEmail = signedInEmail,
+            currentAiSettings = aiSettings,
+            onLoadProviderDefaults = { viewModel.loadAiSettingsForProvider(it) },
+            onSaveAiConfig = { provider, url, model, key ->
+                viewModel.saveAiProviderConfig(provider, url, model, key)
+            },
+            onClearAiApiKey = { viewModel.clearAiApiKey(it) },
+            onSwitchToLocalMode = {
+                signOut(credentialManager, scope) {
+                    onSwitchToLocalMode()
+                }
+            },
+            onSwitchToGoogleSignIn = onSwitchToGoogleSignIn,
+            onDismiss = { showSettingsDialog = false }
+        )
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -724,7 +799,21 @@ private fun AuthenticatedConsoleShell(
                                     style = MaterialTheme.typography.titleLarge,
                                     color = MaterialTheme.colorScheme.onBackground
                                 )
-                                if (silentTapMode) {
+                                if (isLocalMode || !viewModel.isCloudSynced) {
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                                    ) {
+                                        Text(
+                                            text = "LOCAL",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                } else if (silentTapMode) {
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Surface(
                                         shape = RoundedCornerShape(50),
@@ -747,13 +836,24 @@ private fun AuthenticatedConsoleShell(
                         ),
                         actions = {
                             IconButton(
+                                onClick = { showSettingsDialog = true },
+                                modifier = Modifier.testTag("top_settings_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "AI and Storage settings",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            IconButton(
                                 onClick = { showQuickGuide = true },
                                 modifier = Modifier.testTag("top_help_guide_button")
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
                                     contentDescription = "How TapNC works",
-                                    tint = MaterialTheme.colorScheme.primary,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.size(21.dp)
                                 )
                             }
@@ -776,16 +876,18 @@ private fun AuthenticatedConsoleShell(
                                     )
                                 }
                             }
-                            IconButton(
-                                onClick = { signOut(credentialManager, scope) },
-                                modifier = Modifier.testTag("top_sign_out_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                    contentDescription = "Sign out",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(21.dp)
-                                )
+                            if (!isLocalMode && viewModel.isCloudSynced) {
+                                IconButton(
+                                    onClick = { signOut(credentialManager, scope) },
+                                    modifier = Modifier.testTag("top_sign_out_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.Logout,
+                                        contentDescription = "Sign out",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                }
                             }
                         }
                     )
@@ -893,6 +995,9 @@ private fun AuthenticatedConsoleShell(
 
                                     TapFlowTab.WRITE -> WriteTagScreen(
                                         state = writerState,
+                                        isLocalMode = isLocalMode || !viewModel.isCloudSynced,
+                                        aiProviderLabel = aiSettings.provider.displayName,
+                                        onOpenAiSettings = { showSettingsDialog = true },
                                         onUpdateMeta = { n, r, d -> viewModel.updateRoutineMeta(name = n, room = r, description = d) },
                                         onAddAction = { action, isSecondary -> viewModel.addActionStep(action, isSecondary) },
                                         onRemoveAction = { idx, isSecondary -> viewModel.removeActionStep(idx, isSecondary) },
@@ -905,6 +1010,7 @@ private fun AuthenticatedConsoleShell(
                                         onSetRawMode = { viewModel.setRawJsonMode(it) },
                                         onUpdateRawJson = { viewModel.updateRawJsonText(it) },
                                         onSetCompatibilityMode = { viewModel.setCompatibilityMode(it) },
+                                        onSetTargetTagProfile = { viewModel.setTargetTagProfile(it) },
                                         onSetIncludeAar = { viewModel.setIncludeAar(it) },
                                         onSetLockMode = { viewModel.setLockMode(it) },
                                         onConfirmPermanentLock = { viewModel.setPermanentLockConfirmed(it) },
@@ -936,9 +1042,11 @@ private fun AuthenticatedConsoleShell(
 
                                     TapFlowTab.ASSISTANT -> AiAssistantScreen(
                                         chatState = chatState,
+                                        aiSettings = aiSettings,
+                                        onOpenAiSettings = { showSettingsDialog = true },
                                         onSendPrompt = { viewModel.sendChatPrompt(it) },
                                         onLoadJsonToWriter = { json ->
-                                            viewModel.loadRawJsonIntoWriter(json, "Gemini Routine")
+                                            viewModel.loadRawJsonIntoWriter(json, "AI Routine")
                                             currentTab = TapFlowTab.WRITE
                                         }
                                     )

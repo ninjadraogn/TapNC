@@ -203,13 +203,13 @@ fun InspectorScreen(
                             )
                             HelpInfoButton(
                                 title = "Tag Hardware Lab",
-                                body = "• Scan & Inspect Tag: Reads a physical NTAG215 sticker without running its actions so you can view its payload, lock status, and 135-page raw hex dump.\n• Password: Set or remove a 4-char write password.\n• Lock RO: Permanently fuse a tag read-only (cannot be undone).\n• Erase: Clear a writable tag back to blank.",
+                                body = "• Scan & Inspect Tag: Reads NTAG213/215/216, MIFARE Classic/Ultralight, Type 4 (DESFire / NTAG 424), Type 5 (ISO 15693), FeliCa, or UID-only cards without running actions.\n• Password: Set or remove a 4-char write password on NTAG213/215/216.\n• Lock RO: Permanently fuse an NDEF tag read-only (cannot be undone).\n• Erase: Clear a writable NDEF tag back to blank.",
                                 testTag = "help_hardware_lab"
                             )
                         }
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = "Inspect 135-page NTAG215 memory, verify lock bits, or clone physical tags.",
+                            text = "Inspect NTAG213/215/216, MIFARE, Type 4/5 & UID-only tags, verify lock bits, or clone.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -317,7 +317,7 @@ fun InspectorScreen(
                 )
                 HelpInfoButton(
                     title = "Your Saved Tags & Smart Rules",
-                    body = "Every physical NTAG215 sticker you write or inspect is tracked here by its unique chip UID. Tap Smart Rule on any tag to make that sticker toggle between two cloud scenes or switch behavior by time of day without even rewriting the tag!",
+                    body = "Every physical NFC sticker, card, or keyfob you write or inspect is tracked here by its unique chip UID. Tap Smart Rule on any tag—even read-only transit cards or hotel keys—to trigger routines, toggle scenes, or run time-of-day rules by UID!",
                     testTag = "help_saved_tags"
                 )
             }
@@ -349,7 +349,7 @@ fun InspectorScreen(
                     item {
                         ConsoleCard {
                             Text(
-                                text = "No physical NTAG215 tags cataloged yet. Any tag you write is automatically saved here with its UID and lock status.",
+                                text = "No physical NFC tags cataloged yet. Any tag you write or inspect is automatically saved here with its chip type, UID, and lock status.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -419,7 +419,7 @@ private fun InspectionTelemetryCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = inspection.tagUid,
+                        text = "${inspection.tagUid} • ${inspection.nfcForumType}",
                         style = MaterialTheme.typography.labelMedium.copy(fontFamily = JetBrainsMonoFontFamily),
                         color = MaterialTheme.colorScheme.secondary
                     )
@@ -446,6 +446,12 @@ private fun InspectionTelemetryCard(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        val memorySummaryText = when {
+            inspection.usableCapacityBytes <= 0 -> "UID-only (non-NDEF)"
+            inspection.totalPages > 0 -> "${inspection.currentUsedBytes} / ${inspection.usableCapacityBytes} B (${inspection.totalPages} pages)"
+            else -> "${inspection.currentUsedBytes} / ${inspection.usableCapacityBytes} B"
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
@@ -456,7 +462,7 @@ private fun InspectionTelemetryCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                text = "${inspection.currentUsedBytes} / ${inspection.usableCapacityBytes} B (${inspection.totalPages} pages)",
+                text = memorySummaryText,
                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                 color = MaterialTheme.colorScheme.primary
             )
@@ -492,6 +498,23 @@ private fun InspectionTelemetryCard(
             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+
+        if (inspection.usableCapacityBytes <= 0 || (!inspection.writable && inspection.decodedJson == null)) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Tip: Even read-only or non-NDEF cards (transit cards, badges, hotel keys) can trigger TapNC automations! Tap 'Smart Rule' below to bind a routine to this card's UID.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
 
         Spacer(modifier = Modifier.height(12.dp))
         Row(

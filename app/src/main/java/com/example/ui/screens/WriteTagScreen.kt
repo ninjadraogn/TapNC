@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +27,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -77,6 +81,7 @@ import com.example.automation.BuiltPresetPair
 import com.example.automation.TagBehaviorMode
 import com.example.data.ActionType
 import com.example.data.RoutineActionData
+import com.example.nfc.NfcTagProfile
 import com.example.nfc.TagCompatibilityMode
 import com.example.nfc.TagLockMode
 import com.example.ui.WriterDraftState
@@ -91,6 +96,9 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 @Composable
 fun WriteTagScreen(
     state: WriterDraftState,
+    isLocalMode: Boolean = false,
+    aiProviderLabel: String = "Built-in Gemini",
+    onOpenAiSettings: () -> Unit = {},
     onUpdateMeta: (name: String?, room: String?, description: String?) -> Unit,
     onAddAction: (RoutineActionData, Boolean) -> Unit,
     onRemoveAction: (Int, Boolean) -> Unit,
@@ -101,6 +109,7 @@ fun WriteTagScreen(
     onSetRawMode: (Boolean) -> Unit,
     onUpdateRawJson: (String) -> Unit,
     onSetCompatibilityMode: (TagCompatibilityMode) -> Unit,
+    onSetTargetTagProfile: (NfcTagProfile) -> Unit,
     onSetIncludeAar: (Boolean) -> Unit,
     onSetLockMode: (TagLockMode) -> Unit,
     onConfirmPermanentLock: (Boolean) -> Unit,
@@ -132,7 +141,10 @@ fun WriteTagScreen(
     val hasExistingRealActions = remember(state.actions) {
         state.actions.any { act ->
             val t = act.target.trim().lowercase()
-            t.startsWith("kasa://") || t.startsWith("tapo://") ||
+            t.startsWith("kasa://") || t.startsWith("tapo://") || t.startsWith("ha://") ||
+                t.startsWith("alexa://") || t.startsWith("st://") || t.startsWith("hubitat://") ||
+                t.startsWith("openhab://") || t.startsWith("roku://") || t.startsWith("sonos://") ||
+                t.startsWith("wol://") || t.startsWith("switchbot://") || t.startsWith("esphome://") ||
                 ((t.startsWith("http://") || t.startsWith("https://")) &&
                     !t.contains("homeassistant.local") &&
                     !t.contains("ha.local") &&
@@ -159,9 +171,39 @@ fun WriteTagScreen(
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Sleek Compact Tag Storage Gauge
+        // 1. Sleek Compact Tag Storage Gauge + Target Tag Chip Selector
         item {
-            Ntag215CapacityMeter(validation = state.validation)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Ntag215CapacityMeter(validation = state.validation)
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(NfcTagProfile.entries, key = { it.name }) { profile ->
+                        val selected = state.targetTagProfile == profile
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSetTargetTagProfile(profile) },
+                            label = {
+                                Text(
+                                    text = profile.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            modifier = Modifier.testTag("tag_profile_chip_${profile.name.lowercase()}")
+                        )
+                    }
+                }
+                if (state.targetTagProfile == NfcTagProfile.NTAG213) {
+                    Text(
+                        text = "NTAG213 compact mode: AAR disabled to save ~46B so 1-action routines fit inside 144 bytes.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                }
+            }
         }
 
         // 2. Quick-Start Studio Action Tiles (Smart Lights Wizard + Collapsible Gemini AI)
@@ -211,12 +253,12 @@ fun WriteTagScreen(
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "Light Wizard",
+                                text = "Device Presets",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Kasa, Tapo, Aqara…",
+                                text = "Lights, TV, Audio, Locks…",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -294,11 +336,30 @@ fun WriteTagScreen(
                     borderColor = AmbientViolet.copy(alpha = 0.45f),
                     accentGlow = AmbientViolet
                 ) {
-                    Text(
-                        text = "Generate with Gemini",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Generate with $aiProviderLabel",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        TextButton(
+                            onClick = onOpenAiSettings,
+                            modifier = Modifier.testTag("writer_switch_ai_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "Change AI provider",
+                                tint = AmbientViolet,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Switch AI", color = AmbientViolet, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(
                         value = aiPrompt,
@@ -510,7 +571,7 @@ fun WriteTagScreen(
                                 ) {
                                     Icon(Icons.Rounded.Lightbulb, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Open Light Wizard (IFTTT / Shelly)")
+                                    Text("Open Smart Home Wizard (HA / Alexa / IFTTT)")
                                 }
                             }
                         }
@@ -681,7 +742,7 @@ fun WriteTagScreen(
                     item {
                         ConsoleCard {
                             Text(
-                                text = "Add a Step B (or use Light Wizard with Toggle Pair enabled) so alternating taps switch On ↔ Off.",
+                                text = "Add a Step B (or use Device Presets with Toggle Pair enabled) so alternating taps switch On ↔ Off.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -974,9 +1035,13 @@ fun WriteTagScreen(
                         .height(48.dp)
                         .testTag("save_routine_cloud_button")
                 ) {
-                    Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        imageVector = if (isLocalMode) Icons.Rounded.Save else Icons.Rounded.CloudUpload,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Save Cloud")
+                    Text(if (isLocalMode) "Save Local" else "Save Cloud")
                 }
 
                 FilledTonalButton(
@@ -998,8 +1063,8 @@ fun WriteTagScreen(
                 }
 
                 HelpInfoButton(
-                    title = "Write, Save Cloud & Batch Clone",
-                    body = "• Tap to Write NTAG215: Arms NFC write mode—hold your phone against one NTAG215 sticker to program it.\n• Save Cloud: Backs up this scene to your Google account so you can run it from Home or rewrite tags later.\n• Batch Clone: Keeps write mode open so you can tap multiple blank stickers in a row with the same scene.",
+                    title = "Write, Save & Batch Clone",
+                    body = "• Tap to Write NTAG215: Arms NFC write mode—hold your phone against one NTAG215 sticker to program it.\n• Save ${if (isLocalMode) "Local" else "Cloud"}: Saves this scene ${if (isLocalMode) "privately on this device" else "to your Google account"} so you can run it from Home or rewrite tags later.\n• Batch Clone: Keeps write mode open so you can tap multiple blank stickers in a row with the same scene.",
                     testTag = "help_write_actions"
                 )
             }
@@ -1173,7 +1238,7 @@ private fun AddActionStepDialog(
                         )
                     }
                     Text(
-                        text = "Tip: For silent 1-tap light toggles with no screen tap, use Light Wizard or WH (Webhook).",
+                        text = "Tip: For silent 1-tap smart home control with no screen tap, use Device Presets or WH (Webhook).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

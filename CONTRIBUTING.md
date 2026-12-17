@@ -11,11 +11,11 @@ Thank you for your interest in contributing to **TapNC**! Contributions of all k
 2. **Keep changes focused and modular**:
    - Follow standard Kotlin and Jetpack Compose / Material 3 conventions.
    - Maintain accessible `48.dp` minimum touch targets and meaningful `contentDescription` labels on interactive controls.
-   - Respect the **504-byte NTAG215 NDEF payload limit** when changing tag payload formats.
+   - Respect target NFC tag capacity limits (**144B NTAG213**, **504B NTAG215**, **888B NTAG216**) when changing tag payload formats.
 3. **Verify security & privacy**:
    - Never hardcode API keys, passwords, personal IPs, or signing keystores.
    - Never write credentials onto NFC tags or print secrets to logs.
-   - Any new outbound network or NFC tag execution path must preserve sticker trust pinning and URL/LAN validation.
+   - Any new outbound network or NFC tag execution path must preserve sticker trust pinning, URL/LAN validation, and diagnostic log sanitization.
 4. **Run the unit test suite** before opening a PR:
    ```bash
    ./gradlew :app:testDebugUnitTest
@@ -26,8 +26,8 @@ Thank you for your interest in contributing to **TapNC**! Contributions of all k
 
 Please use the **Bug Report** issue template and include:
 - Phone model and Android version
-- Smart light brand/model (if applicable) and NFC chip type (e.g., NTAG215)
-- Exported TapNC Diagnostic Log (keys and passwords are automatically redacted, but please double-check before posting)
+- Smart device, hub, or platform (if applicable) and NFC chip type (e.g., NTAG213, NTAG215, NTAG216, MIFARE, DESFire)
+- Exported TapNC Diagnostic Log with **Privacy-Safe Export** enabled (masks secrets, LAN IPs, MAC addresses, Tag UIDs, and User IDs)
 
 ## Community Standards
 

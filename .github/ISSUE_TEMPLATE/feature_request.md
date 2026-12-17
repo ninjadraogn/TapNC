@@ -1,6 +1,6 @@
 ---
 name: Feature Request
-about: Suggest a new smart-light brand, NFC workflow, or improvement for TapNC
+about: Suggest a new smart-home device, NFC workflow, or improvement for TapNC
 title: "[Feature] "
 labels: enhancement
 ---

@@ -5,43 +5,55 @@ import android.nfc.NdefMessage
 import android.nfc.NdefRecord
 import android.nfc.Tag
 import android.nfc.TagLostException
+import android.nfc.tech.IsoDep
+import android.nfc.tech.MifareClassic
+import android.nfc.tech.MifareUltralight
 import android.nfc.tech.Ndef
 import android.nfc.tech.NdefFormatable
 import android.nfc.tech.NfcA
+import android.nfc.tech.NfcB
+import android.nfc.tech.NfcF
+import android.nfc.tech.NfcV
 import com.example.data.TagLockState
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
 import java.io.IOException
 
 /**
- * Hardware NTAG215 NFC controller handling inspection, custom JSON writing,
- * strict 504-byte capacity checks, read-back verification, irreversible read-only locking,
- * and reversible 32-bit NTAG215 PWD/PACK password protection.
+ * Multi-chip NFC controller supporting NXP NTAG213/215/216 (full memory dump + 32-bit PWD/PACK protection),
+ * MIFARE Ultralight / Classic, NFC Forum Type 4 (ISO-DEP / DESFire / NTAG 424), Type 5 (ISO 15693 / ICODE / ST25TV),
+ * and Type 3 (FeliCa) tags with dynamic capacity validation and read-back verification.
  */
 object Ntag215Manager {
 
     private data class ChipHardwareProbe(
         val chipType: String,
+        val nfcForumType: String,
         val isNtag215: Boolean,
+        val ntagConfig: Ntag21xConfigPages?,
         val totalPages: Int,
+        val estimatedCapacityBytes: Int,
         val auth0Page: Int?,
         val memoryPages: List<Ntag215MemoryPage> = emptyList()
     )
 
-    private fun classifyPageRegion(pageIndex: Int, totalPages: Int): Ntag215PageRegion {
-        val is215 = totalPages == Ntag215Constants.NTAG215_TOTAL_PAGES
+    private fun classifyPageRegion(pageIndex: Int, totalPages: Int, cfg: Ntag21xConfigPages?): Ntag215PageRegion {
         return when {
             pageIndex in 0..2 -> Ntag215PageRegion.HEADER_UID
             pageIndex == 3 -> Ntag215PageRegion.CAPABILITY
-            is215 && pageIndex == 130 -> Ntag215PageRegion.DYNAMIC_LOCK
-            is215 && pageIndex in 131..132 -> Ntag215PageRegion.CONFIG
-            is215 && pageIndex in 133..134 -> Ntag215PageRegion.PASSWORD
+            cfg != null && pageIndex == cfg.dynamicLockPage -> Ntag215PageRegion.DYNAMIC_LOCK
+            cfg != null && pageIndex in cfg.cfg0Page..cfg.cfg1Page -> Ntag215PageRegion.CONFIG
+            cfg != null && pageIndex in cfg.pwdPage..cfg.packPage -> Ntag215PageRegion.PASSWORD
             pageIndex >= totalPages - 5 && totalPages >= 45 -> Ntag215PageRegion.CONFIG
             else -> Ntag215PageRegion.USER_NDEF
         }
     }
 
-    private fun readFullMemoryDump(nfcA: NfcA, totalPages: Int): List<Ntag215MemoryPage> {
+    private fun readFullMemoryDump(
+        nfcA: NfcA,
+        totalPages: Int,
+        cfg: Ntag21xConfigPages?
+    ): List<Ntag215MemoryPage> {
         val targetPages = totalPages.coerceIn(16, 231)
         val pages = mutableListOf<Ntag215MemoryPage>()
         var page = 0
@@ -59,7 +71,7 @@ object Ntag215Manager {
                         Ntag215MemoryPage(
                             pageIndex = idx,
                             bytes = slice,
-                            region = classifyPageRegion(idx, targetPages)
+                            region = classifyPageRegion(idx, targetPages, cfg)
                         )
                     )
                 }
@@ -69,46 +81,187 @@ object Ntag215Manager {
                 break
             }
         }
-        DebugLogStore.d(LogCategory.NFC, "Read ${pages.size}/$targetPages NTAG memory pages (${pages.size * 4}B)")
+        DebugLogStore.d(LogCategory.NFC, "Read ${pages.size}/$targetPages Type-2 memory pages (${pages.size * 4}B)")
         return pages
     }
 
-    private fun probeNfcAChip(tag: Tag, includeMemoryDump: Boolean = false): ChipHardwareProbe {
+    private fun probeTagHardware(tag: Tag, includeMemoryDump: Boolean = false): ChipHardwareProbe {
+        // 1. NFC Forum Type 5 (ISO 15693 / NfcV: NXP ICODE SLIX/SLIX2, ST25TV, TI Tag-it)
+        val nfcV = NfcV.get(tag)
+        if (nfcV != null) {
+            var estimatedBytes = Ntag215Constants.TYPE5_DEFAULT_NDEF_BYTES
+            var totalBlocks = 0
+            try {
+                nfcV.connect()
+                // ISO 15693 GET SYSTEM INFORMATION (flags=0x02 high data rate, cmd=0x2B)
+                val resp = nfcV.transceive(byteArrayOf(0x02.toByte(), 0x2B.toByte()))
+                if (resp != null && resp.size >= 14 && resp[0] == 0x00.toByte()) {
+                    val infoFlags = resp[1].toInt() and 0xFF
+                    var idx = 10 // skip response flag(1) + infoFlags(1) + UID(8)
+                    if ((infoFlags and 0x01) != 0) idx += 1 // DSFID
+                    if ((infoFlags and 0x02) != 0) idx += 1 // AFI
+                    if ((infoFlags and 0x04) != 0 && idx + 1 < resp.size) {
+                        val blocks = (resp[idx].toInt() and 0xFF) + 1
+                        val blockSize = (resp[idx + 1].toInt() and 0x1F) + 1
+                        totalBlocks = blocks
+                        estimatedBytes = (blocks * blockSize).coerceAtLeast(32)
+                    }
+                }
+            } catch (e: Exception) {
+                DebugLogStore.d(LogCategory.NFC, "NfcV GET_SYSTEM_INFO unsupported", e.message)
+            } finally {
+                try { nfcV.close() } catch (_: Exception) {}
+            }
+            return ChipHardwareProbe(
+                chipType = "ISO 15693 / Type 5 (ICODE / ST25TV)",
+                nfcForumType = "Type 5 (ISO 15693)",
+                isNtag215 = false,
+                ntagConfig = null,
+                totalPages = totalBlocks,
+                estimatedCapacityBytes = estimatedBytes,
+                auth0Page = null
+            )
+        }
+
+        // 2. NFC Forum Type 3 (Sony FeliCa / NfcF)
+        if (NfcF.get(tag) != null) {
+            return ChipHardwareProbe(
+                chipType = "FeliCa (Type 3)",
+                nfcForumType = "Type 3 (FeliCa)",
+                isNtag215 = false,
+                ntagConfig = null,
+                totalPages = 0,
+                estimatedCapacityBytes = 256,
+                auth0Page = null
+            )
+        }
+
+        // 3. MIFARE Classic (1K / 4K / Mini)
+        val mifareClassic = MifareClassic.get(tag)
+        if (mifareClassic != null) {
+            val (name, capacity) = when (mifareClassic.type) {
+                MifareClassic.TYPE_CLASSIC -> when (mifareClassic.size) {
+                    MifareClassic.SIZE_4K -> "MIFARE Classic 4K" to 3356
+                    MifareClassic.SIZE_MINI -> "MIFARE Classic Mini" to 192
+                    else -> "MIFARE Classic 1K" to Ntag215Constants.MIFARE_CLASSIC_1K_NDEF_BYTES
+                }
+                MifareClassic.TYPE_PLUS -> "MIFARE Plus" to Ntag215Constants.MIFARE_CLASSIC_1K_NDEF_BYTES
+                MifareClassic.TYPE_PRO -> "MIFARE Pro" to Ntag215Constants.MIFARE_CLASSIC_1K_NDEF_BYTES
+                else -> "MIFARE Classic" to Ntag215Constants.MIFARE_CLASSIC_1K_NDEF_BYTES
+            }
+            return ChipHardwareProbe(
+                chipType = name,
+                nfcForumType = "MIFARE Classic",
+                isNtag215 = false,
+                ntagConfig = null,
+                totalPages = mifareClassic.blockCount,
+                estimatedCapacityBytes = capacity,
+                auth0Page = null
+            )
+        }
+
+        // 4. NFC Forum Type 4 (ISO-DEP: MIFARE DESFire EV1/2/3, NTAG 424 DNA, ST25TA, Smartcards)
+        if (IsoDep.get(tag) != null) {
+            val isTypeB = NfcB.get(tag) != null
+            return ChipHardwareProbe(
+                chipType = if (isTypeB) "ISO-DEP Type 4B" else "Type 4A (DESFire / NTAG 424)",
+                nfcForumType = if (isTypeB) "Type 4B (ISO-DEP)" else "Type 4A (ISO-DEP)",
+                isNtag215 = false,
+                ntagConfig = null,
+                totalPages = 0,
+                estimatedCapacityBytes = Ntag215Constants.TYPE4_DEFAULT_NDEF_BYTES,
+                auth0Page = null
+            )
+        }
+
+        // 5. NFC-B without IsoDep
+        if (NfcB.get(tag) != null) {
+            return ChipHardwareProbe(
+                chipType = "ISO 14443-3B (NFC-B)",
+                nfcForumType = "NFC-B",
+                isNtag215 = false,
+                ntagConfig = null,
+                totalPages = 0,
+                estimatedCapacityBytes = 504,
+                auth0Page = null
+            )
+        }
+
+        // 6. NFC-A Type 2 (NTAG210/212/213/215/216, NTAG I2C, MIFARE Ultralight / EV1 / C)
         val nfcA = NfcA.get(tag) ?: return ChipHardwareProbe(
             chipType = "ISO-NFC Tag",
+            nfcForumType = "NFC Tag",
             isNtag215 = false,
+            ntagConfig = null,
             totalPages = 0,
+            estimatedCapacityBytes = Ntag215Constants.NTAG215_USABLE_NDEF_BYTES,
             auth0Page = null
         )
+        val ultralightType = MifareUltralight.get(tag)?.type
+
         return try {
             nfcA.connect()
             nfcA.timeout = 1400
-            var chipType = "NFC-A (Type 2)"
-            var isNtag215 = false
-            var totalPages = 0
+            var chipType = when (ultralightType) {
+                MifareUltralight.TYPE_ULTRALIGHT_C -> "MIFARE Ultralight C (144B)"
+                MifareUltralight.TYPE_ULTRALIGHT -> "MIFARE Ultralight / Type 2"
+                else -> "NFC-A (Type 2)"
+            }
+            var ntagConfig: Ntag21xConfigPages? = null
+            var totalPages = if (ultralightType == MifareUltralight.TYPE_ULTRALIGHT_C) 48 else 0
+            var estimatedBytes = if (ultralightType == MifareUltralight.TYPE_ULTRALIGHT_C) 144 else Ntag215Constants.NTAG215_USABLE_NDEF_BYTES
             var auth0Page: Int? = null
 
-            // NXP NTAG GET_VERSION command (0x60) returns 8 bytes; byte[6] identifies storage size.
+            // NXP NTAG / Ultralight EV1 GET_VERSION command (0x60) returns 8 bytes;
+            // byte[2] = product type (0x04 = NTAG, 0x03 = Ultralight), byte[6] = storage size.
             try {
                 val version = nfcA.transceive(byteArrayOf(0x60.toByte()))
                 if (version != null && version.size >= 8) {
+                    val productType = version[2].toInt() and 0xFF
                     val storageByte = version[6].toInt() and 0xFF
-                    when (storageByte) {
-                        0x0F -> {
-                            chipType = "NTAG213 (144B)"
-                            totalPages = 45
+                    val matched21x = if (productType == 0x04) Ntag21xConfigPages.forStorageByte(storageByte) else null
+                    if (matched21x != null) {
+                        ntagConfig = matched21x
+                        chipType = matched21x.chipName
+                        totalPages = matched21x.totalPages
+                        estimatedBytes = matched21x.usableBytes
+                    } else if (productType == 0x03) {
+                        when (storageByte) {
+                            0x0B -> {
+                                chipType = "MIFARE Ultralight EV1 (48B)"
+                                totalPages = 20
+                                estimatedBytes = 48
+                            }
+                            0x0E -> {
+                                chipType = "MIFARE Ultralight EV1 (128B)"
+                                totalPages = 41
+                                estimatedBytes = 128
+                            }
+                            else -> chipType = "MIFARE Ultralight EV1"
                         }
-                        0x11 -> {
-                            chipType = "NTAG215"
-                            isNtag215 = true
-                            totalPages = Ntag215Constants.NTAG215_TOTAL_PAGES
-                        }
-                        0x13 -> {
-                            chipType = "NTAG216 (888B)"
-                            totalPages = 231
-                        }
-                        else -> {
-                            chipType = "NTAG (0x${"%02X".format(storageByte)})"
+                    } else {
+                        when (storageByte) {
+                            0x0B -> {
+                                chipType = "NTAG210 (48B)"
+                                totalPages = 20
+                                estimatedBytes = 48
+                            }
+                            0x0E -> {
+                                chipType = "NTAG212 (128B)"
+                                totalPages = 41
+                                estimatedBytes = 128
+                            }
+                            0x15 -> {
+                                chipType = "NTAG I2C 1K (888B)"
+                                totalPages = 231
+                                estimatedBytes = 888
+                            }
+                            0x17 -> {
+                                chipType = "NTAG I2C 2K (1904B)"
+                                totalPages = 231
+                                estimatedBytes = 1904
+                            }
+                            else -> chipType = "NTAG (0x${"%02X".format(storageByte)})"
                         }
                     }
                     DebugLogStore.d(
@@ -121,36 +274,45 @@ object Ntag215Manager {
                 DebugLogStore.d(LogCategory.NFC, "GET_VERSION unsupported on this tag", e.message)
             }
 
-            // If NTAG215, read page 131 (CFG0) to inspect AUTH0 byte (index 3)
-            if (isNtag215) {
+            // If NTAG213/215/216, read its chip-specific CFG0 page to inspect AUTH0 byte (index 3)
+            if (ntagConfig != null) {
                 try {
                     val cfgRead = nfcA.transceive(
-                        byteArrayOf(0x30.toByte(), Ntag215Constants.NTAG215_PAGE_CFG0.toByte())
+                        byteArrayOf(0x30.toByte(), ntagConfig.cfg0Page.toByte())
                     )
                     if (cfgRead != null && cfgRead.size >= 4) {
                         auth0Page = cfgRead[3].toInt() and 0xFF
                         DebugLogStore.d(
                             LogCategory.NFC,
-                            "NTAG215 CFG0 read complete",
+                            "${ntagConfig.chipName} CFG0 read complete",
                             "AUTH0=0x${"%02X".format(auth0Page)} (pages >= $auth0Page require PWD_AUTH)"
                         )
                     }
                 } catch (e: Exception) {
-                    DebugLogStore.d(LogCategory.NFC, "Unable to read NTAG215 CFG0 page", e.message)
+                    DebugLogStore.d(LogCategory.NFC, "Unable to read ${ntagConfig.chipName} CFG0 page", e.message)
                 }
             }
 
             val memoryPages = if (includeMemoryDump) {
-                val dumpPages = if (totalPages > 0) totalPages else Ntag215Constants.NTAG215_TOTAL_PAGES
-                readFullMemoryDump(nfcA, dumpPages)
+                val dumpPages = if (totalPages > 0) totalPages else 45
+                readFullMemoryDump(nfcA, dumpPages, ntagConfig)
             } else {
                 emptyList()
             }
 
-            ChipHardwareProbe(chipType, isNtag215, totalPages, auth0Page, memoryPages)
+            ChipHardwareProbe(
+                chipType = chipType,
+                nfcForumType = "Type 2 (NFC-A)",
+                isNtag215 = ntagConfig == Ntag21xConfigPages.NTAG215,
+                ntagConfig = ntagConfig,
+                totalPages = totalPages,
+                estimatedCapacityBytes = estimatedBytes,
+                auth0Page = auth0Page,
+                memoryPages = memoryPages
+            )
         } catch (e: Exception) {
             DebugLogStore.w(LogCategory.NFC, "NfcA hardware probe failed", e.message)
-            ChipHardwareProbe("NFC-A Tag", false, 0, null)
+            ChipHardwareProbe("NFC-A Tag", "Type 2 (NFC-A)", false, null, 0, Ntag215Constants.NTAG215_USABLE_NDEF_BYTES, null)
         } finally {
             try {
                 nfcA.close()
@@ -159,7 +321,7 @@ object Ntag215Manager {
         }
     }
 
-    private fun authenticateNtag215Password(tag: Tag, passwordBytes: ByteArray): Boolean {
+    private fun authenticateNtagPassword(tag: Tag, passwordBytes: ByteArray): Boolean {
         val nfcA = NfcA.get(tag) ?: return false
         return try {
             nfcA.connect()
@@ -175,11 +337,11 @@ object Ntag215Manager {
             val ok = packResponse != null && packResponse.size >= 2
             DebugLogStore.i(
                 LogCategory.NFC,
-                if (ok) "NTAG215 PWD_AUTH succeeded" else "NTAG215 PWD_AUTH returned unexpected PACK"
+                if (ok) "NTAG PWD_AUTH succeeded" else "NTAG PWD_AUTH returned unexpected PACK"
             )
             ok
         } catch (e: Exception) {
-            DebugLogStore.e(LogCategory.NFC, "NTAG215 PWD_AUTH failed", throwable = e)
+            DebugLogStore.e(LogCategory.NFC, "NTAG PWD_AUTH failed", throwable = e)
             false
         } finally {
             try {
@@ -189,59 +351,62 @@ object Ntag215Manager {
         }
     }
 
-    private fun writeNtag215PasswordPages(tag: Tag, passwordBytes: ByteArray?): Boolean {
+    /**
+     * Configures 32-bit PWD / 16-bit PACK / AUTH0 write-only protection on NTAG213, NTAG215, or NTAG216.
+     */
+    private fun writeNtag21xPasswordPages(
+        tag: Tag,
+        config: Ntag21xConfigPages,
+        passwordBytes: ByteArray?
+    ): Boolean {
         val nfcA = NfcA.get(tag) ?: return false
         return try {
             nfcA.connect()
             nfcA.timeout = 1500
             if (passwordBytes != null) {
-                // 1. Write 4-byte PWD to page 133 (0x85)
+                // 1. Write 4-byte PWD
                 nfcA.transceive(
                     byteArrayOf(
                         0xA2.toByte(),
-                        Ntag215Constants.NTAG215_PAGE_PWD.toByte(),
+                        config.pwdPage.toByte(),
                         passwordBytes[0],
                         passwordBytes[1],
                         passwordBytes[2],
                         passwordBytes[3]
                     )
                 )
-                // 2. Write 2-byte PACK (0x54, 0x46 = "TF") + RFUI to page 134 (0x86)
+                // 2. Write 2-byte PACK (0x54, 0x46 = "TF") + RFUI
                 nfcA.transceive(
                     byteArrayOf(
                         0xA2.toByte(),
-                        Ntag215Constants.NTAG215_PAGE_PACK.toByte(),
+                        config.packPage.toByte(),
                         0x54.toByte(),
                         0x46.toByte(),
                         0x00.toByte(),
                         0x00.toByte()
                     )
                 )
-                // 3. Read current CFG0 (page 131 / 0x83) and set AUTH0 = 0x04 (write-protect all user pages)
-                val cfg0 = nfcA.transceive(
-                    byteArrayOf(0x30.toByte(), Ntag215Constants.NTAG215_PAGE_CFG0.toByte())
-                )
+                // 3. Read current CFG0 and set AUTH0 = 0x04 (write-protect all user pages)
+                val cfg0 = nfcA.transceive(byteArrayOf(0x30.toByte(), config.cfg0Page.toByte()))
                 if (cfg0 == null || cfg0.size < 4) return false
                 nfcA.transceive(
                     byteArrayOf(
                         0xA2.toByte(),
-                        Ntag215Constants.NTAG215_PAGE_CFG0.toByte(),
+                        config.cfg0Page.toByte(),
                         cfg0[0],
                         cfg0[1],
                         cfg0[2],
                         0x04.toByte()
                     )
                 )
-                // 4. Read CFG1 (page 132 / 0x84) and ensure PROT=0 (write-only auth so tapping still reads!)
-                val cfg1 = nfcA.transceive(
-                    byteArrayOf(0x30.toByte(), Ntag215Constants.NTAG215_PAGE_CFG1.toByte())
-                )
+                // 4. Read CFG1 and ensure PROT=0 (write-only auth so tapping still reads!)
+                val cfg1 = nfcA.transceive(byteArrayOf(0x30.toByte(), config.cfg1Page.toByte()))
                 if (cfg1 != null && cfg1.size >= 4) {
                     val accessWriteOnly = (cfg1[0].toInt() and 0x7F).toByte()
                     nfcA.transceive(
                         byteArrayOf(
                             0xA2.toByte(),
-                            Ntag215Constants.NTAG215_PAGE_CFG1.toByte(),
+                            config.cfg1Page.toByte(),
                             accessWriteOnly,
                             cfg1[1],
                             cfg1[2],
@@ -249,28 +414,26 @@ object Ntag215Manager {
                         )
                     )
                 }
-                DebugLogStore.i(LogCategory.NFC, "NTAG215 password protection enabled (AUTH0=0x04, write-only)")
+                DebugLogStore.i(LogCategory.NFC, "${config.chipName} password protection enabled (AUTH0=0x04, write-only)")
             } else {
-                // Disable password protection by setting AUTH0 = 0xFF on page 131
-                val cfg0 = nfcA.transceive(
-                    byteArrayOf(0x30.toByte(), Ntag215Constants.NTAG215_PAGE_CFG0.toByte())
-                )
+                // Disable password protection by setting AUTH0 = 0xFF
+                val cfg0 = nfcA.transceive(byteArrayOf(0x30.toByte(), config.cfg0Page.toByte()))
                 if (cfg0 == null || cfg0.size < 4) return false
                 nfcA.transceive(
                     byteArrayOf(
                         0xA2.toByte(),
-                        Ntag215Constants.NTAG215_PAGE_CFG0.toByte(),
+                        config.cfg0Page.toByte(),
                         cfg0[0],
                         cfg0[1],
                         cfg0[2],
                         0xFF.toByte()
                     )
                 )
-                DebugLogStore.i(LogCategory.NFC, "NTAG215 password protection cleared (AUTH0=0xFF)")
+                DebugLogStore.i(LogCategory.NFC, "${config.chipName} password protection cleared (AUTH0=0xFF)")
             }
             true
         } catch (e: Exception) {
-            DebugLogStore.e(LogCategory.NFC, "Failed writing NTAG215 PWD/CFG0 pages", throwable = e)
+            DebugLogStore.e(LogCategory.NFC, "Failed writing ${config.chipName} PWD/CFG0 pages", throwable = e)
             false
         } finally {
             try {
@@ -308,8 +471,16 @@ object Ntag215Manager {
                 val (mime, decodedJson) = Ntag215PayloadCodec.extractJsonFromNdefMessage(cached)
                 val parsed = decodedJson?.let { Ntag215PayloadCodec.parseRoutineJson(it) }
                 val lockState = if (!writable) TagLockState.PERMANENTLY_LOCKED else TagLockState.WRITABLE
-                val isNtag215Size = maxCapacity in 480..512
-                val chipLabel = if (isNtag215Size) "NTAG215" else "NFC Forum Type 2"
+                val (chipLabel, forumType, inferredPages, supportsPwd) = when {
+                    NfcV.get(tag) != null -> Quad4("ISO 15693 / Type 5", "Type 5 (ISO 15693)", 0, false)
+                    NfcF.get(tag) != null -> Quad4("FeliCa (Type 3)", "Type 3 (FeliCa)", 0, false)
+                    MifareClassic.get(tag) != null -> Quad4("MIFARE Classic", "MIFARE Classic", 0, false)
+                    IsoDep.get(tag) != null -> Quad4("Type 4 (ISO-DEP / DESFire)", "Type 4 (ISO-DEP)", 0, false)
+                    maxCapacity in 130..152 -> Quad4("NTAG213", "Type 2 (NFC-A)", 45, true)
+                    maxCapacity in 480..512 -> Quad4("NTAG215", "Type 2 (NFC-A)", 135, true)
+                    maxCapacity in 850..900 -> Quad4("NTAG216", "Type 2 (NFC-A)", 231, true)
+                    else -> Quad4("NFC Forum Tag (${maxCapacity}B)", "NFC Forum", 0, false)
+                }
 
                 DebugLogStore.i(
                     LogCategory.NFC,
@@ -321,8 +492,8 @@ object Ntag215Manager {
                     Ntag215Inspection(
                         tagUid = uid,
                         chipType = chipLabel,
-                        ntag215Detected = isNtag215Size,
-                        totalPages = if (isNtag215Size) Ntag215Constants.NTAG215_TOTAL_PAGES else 0,
+                        ntag215Detected = maxCapacity in 480..512,
+                        totalPages = inferredPages,
                         usableCapacityBytes = maxCapacity,
                         currentUsedBytes = usedBytes,
                         writable = writable,
@@ -334,13 +505,15 @@ object Ntag215Manager {
                         decodedJson = decodedJson,
                         parsedPayload = parsed,
                         techList = techs,
-                        memoryPages = emptyList()
+                        memoryPages = emptyList(),
+                        nfcForumType = forumType,
+                        supportsNtagPassword = supportsPwd
                     )
                 )
             }
         }
 
-        val probe = probeNfcAChip(tag, includeMemoryDump = includeMemoryDump)
+        val probe = probeTagHardware(tag, includeMemoryDump = includeMemoryDump)
 
         if (ndef != null) {
             return try {
@@ -356,7 +529,7 @@ object Ntag215Manager {
                     ndef.cachedNdefMessage ?: throw connectErr
                 }
 
-                val maxCapacity = ndef.maxSize.takeIf { it > 0 } ?: Ntag215Constants.NTAG215_USABLE_NDEF_BYTES
+                val maxCapacity = ndef.maxSize.takeIf { it > 0 } ?: probe.estimatedCapacityBytes
                 val writable = ndef.isWritable
                 val canLock = ndef.canMakeReadOnly()
 
@@ -365,19 +538,27 @@ object Ntag215Manager {
                 val (mime, decodedJson) = Ntag215PayloadCodec.extractJsonFromNdefMessage(message)
                 val parsed = decodedJson?.let { Ntag215PayloadCodec.parseRoutineJson(it) }
 
-                val passwordProtected = probe.auth0Page != null && probe.auth0Page in 0x00..0x81
+                val maxProtPage = probe.ntagConfig?.maxProtectedPage ?: 0x81
+                val passwordProtected = probe.auth0Page != null && probe.auth0Page in 0x00..maxProtPage
                 val lockState = when {
                     !writable -> TagLockState.PERMANENTLY_LOCKED
                     passwordProtected -> TagLockState.PASSWORD_PROTECTED
                     else -> TagLockState.WRITABLE
                 }
 
-                val chipLabel = if (probe.isNtag215) "NTAG215" else if (maxCapacity in 480..512) "NTAG215 (504B)" else probe.chipType
+                val chipLabel = when {
+                    probe.ntagConfig != null -> probe.ntagConfig.chipName
+                    probe.chipType != "NFC-A (Type 2)" -> probe.chipType
+                    maxCapacity in 130..152 -> "NTAG213 (144B)"
+                    maxCapacity in 480..512 -> "NTAG215 (504B)"
+                    maxCapacity in 850..900 -> "NTAG216 (888B)"
+                    else -> "${probe.chipType} (${maxCapacity}B)"
+                }
 
                 DebugLogStore.i(
                     LogCategory.NFC,
                     "Inspected $chipLabel ($uid): $usedBytes/${maxCapacity}B, lock=$lockState",
-                    "MIME=$mime, records=${message?.records?.size ?: 0}"
+                    "MIME=$mime, records=${message?.records?.size ?: 0}, forum=${probe.nfcForumType}"
                 )
 
                 Ntag215OperationResult.InspectSuccess(
@@ -397,7 +578,9 @@ object Ntag215Manager {
                         decodedJson = decodedJson,
                         parsedPayload = parsed,
                         techList = techs,
-                        memoryPages = probe.memoryPages
+                        memoryPages = probe.memoryPages,
+                        nfcForumType = probe.nfcForumType,
+                        supportsNtagPassword = probe.ntagConfig != null
                     )
                 )
             } catch (e: TagLostException) {
@@ -416,15 +599,15 @@ object Ntag215Manager {
 
         val formatable = NdefFormatable.get(tag)
         if (formatable != null) {
-            val chipLabel = if (probe.isNtag215) "NTAG215 (Unformatted)" else "${probe.chipType} (Unformatted)"
+            val chipLabel = "${probe.chipType} (Blank / Unformatted)"
             DebugLogStore.i(LogCategory.NFC, "Detected unformatted NdefFormatable tag $uid ($chipLabel)")
             return Ntag215OperationResult.InspectSuccess(
                 Ntag215Inspection(
                     tagUid = uid,
                     chipType = chipLabel,
                     ntag215Detected = probe.isNtag215,
-                    totalPages = if (probe.totalPages > 0) probe.totalPages else Ntag215Constants.NTAG215_TOTAL_PAGES,
-                    usableCapacityBytes = Ntag215Constants.NTAG215_USABLE_NDEF_BYTES,
+                    totalPages = probe.totalPages,
+                    usableCapacityBytes = probe.estimatedCapacityBytes,
                     currentUsedBytes = 0,
                     writable = true,
                     canMakeReadOnly = true,
@@ -435,16 +618,37 @@ object Ntag215Manager {
                     decodedJson = null,
                     parsedPayload = null,
                     techList = techs,
-                    memoryPages = probe.memoryPages
+                    memoryPages = probe.memoryPages,
+                    nfcForumType = probe.nfcForumType,
+                    supportsNtagPassword = probe.ntagConfig != null
                 )
             )
         }
 
-        DebugLogStore.e(LogCategory.NFC, "Unsupported non-NDEF tag $uid", "Techs: ${techs.joinToString()}")
-        return Ntag215OperationResult.Failure(
-            Ntag215ErrorCode.TAG_NOT_NDEF_COMPATIBLE,
-            "Supported techs on tag: ${techs.joinToString()}",
-            uid
+        // Non-NDEF card (transit badge, hotel keycard, raw MIFARE/FeliCa/ISO-15693):
+        // Return a clean hardware inspection so users can still inspect its UID & bind UID Smart Rules!
+        DebugLogStore.i(LogCategory.NFC, "Inspected non-NDEF NFC chip $uid (${probe.chipType})", "Techs: ${techs.joinToString()}")
+        return Ntag215OperationResult.InspectSuccess(
+            Ntag215Inspection(
+                tagUid = uid,
+                chipType = "${probe.chipType} (UID-Only / Non-NDEF)",
+                ntag215Detected = false,
+                totalPages = probe.totalPages,
+                usableCapacityBytes = probe.estimatedCapacityBytes,
+                currentUsedBytes = 0,
+                writable = false,
+                canMakeReadOnly = false,
+                lockState = TagLockState.PERMANENTLY_LOCKED,
+                auth0Page = probe.auth0Page,
+                recordCount = 0,
+                primaryMimeType = null,
+                decodedJson = null,
+                parsedPayload = null,
+                techList = techs,
+                memoryPages = probe.memoryPages,
+                nfcForumType = probe.nfcForumType,
+                supportsNtagPassword = false
+            )
         )
     }
 
@@ -469,18 +673,19 @@ object Ntag215Manager {
             }
         )
 
-        // 1. Validate payload (Universal URI OR TapFlow JSON) & NTAG215 504-byte limit before touching tag hardware
+        // 1. Validate payload syntax & upper bound before touching tag hardware (actual physical tag maxSize is checked below)
+        val preCheckLimit = request.targetMaxBytes.coerceIn(48, Ntag215Constants.MAX_SUPPORTED_NDEF_BYTES)
         val preValidation = if (universalUri != null) {
             Ntag215PayloadCodec.validateUniversalUriPayload(
                 url = universalUri,
-                maxCapacityBytes = Ntag215Constants.NTAG215_USABLE_NDEF_BYTES
+                maxCapacityBytes = preCheckLimit
             )
         } else {
             Ntag215PayloadCodec.validateJsonPayload(
                 rawJson = request.rawJson,
                 includeAar = request.includeAar,
                 aarPackageName = request.aarPackageName,
-                maxCapacityBytes = Ntag215Constants.NTAG215_USABLE_NDEF_BYTES
+                maxCapacityBytes = preCheckLimit
             )
         }
         if (!preValidation.canWrite) {
@@ -499,9 +704,9 @@ object Ntag215Manager {
         } else null
 
         // 2. Probe hardware chip version & check existing password protection
-        val probe = probeNfcAChip(tag)
+        val probe = probeTagHardware(tag)
 
-        // 3. Authenticate existing NTAG215 password if provided
+        // 3. Authenticate existing NTAG213/215/216 password if provided
         if (request.unlockPassword.isNotBlank()) {
             val unlockBytes = Ntag215PayloadCodec.validateNtag215Password(request.unlockPassword)
                 ?: return Ntag215OperationResult.Failure(
@@ -509,10 +714,10 @@ object Ntag215Manager {
                     "Unlock password must be exactly 4 ASCII characters.",
                     uid
                 )
-            if (!authenticateNtag215Password(tag, unlockBytes)) {
+            if (!authenticateNtagPassword(tag, unlockBytes)) {
                 return Ntag215OperationResult.Failure(
                     Ntag215ErrorCode.PASSWORD_AUTH_FAILED,
-                    "NTAG215 rejected PWD_AUTH (0x1B) with the provided unlock password.",
+                    "Tag rejected PWD_AUTH (0x1B) with the provided unlock password.",
                     uid
                 )
             }
@@ -544,16 +749,15 @@ object Ntag215Manager {
                     )
                 }
 
-                val tagMaxSize = ndef.maxSize.takeIf { it > 0 } ?: Ntag215Constants.NTAG215_USABLE_NDEF_BYTES
-                if (rawNdefByteLength > tagMaxSize || totalFrameBytes > tagMaxSize) {
-                    val detail = "Message requires ${totalFrameBytes}B (raw NDEF ${rawNdefByteLength}B) but tag maxSize is ${tagMaxSize}B."
+                val tagMaxSize = ndef.maxSize.takeIf { it > 0 } ?: probe.estimatedCapacityBytes
+                // For Type 4 (ISO-DEP) and MIFARE Classic, ndef.maxSize is raw NDEF bytes (no Type-2 TLV wrapper).
+                val isType2 = probe.nfcForumType.startsWith("Type 2")
+                val requiredForThisTag = if (isType2) totalFrameBytes else rawNdefByteLength
+                if (rawNdefByteLength > tagMaxSize || requiredForThisTag > tagMaxSize) {
+                    val detail = "Message requires ${requiredForThisTag}B (raw NDEF ${rawNdefByteLength}B) but ${probe.chipType} capacity is ${tagMaxSize}B."
                     DebugLogStore.w(LogCategory.NFC, "Write rejected: capacity exceeded on $uid", detail)
                     return Ntag215OperationResult.Failure(
-                        if (tagMaxSize == Ntag215Constants.NTAG215_USABLE_NDEF_BYTES) {
-                            Ntag215ErrorCode.PAYLOAD_EXCEEDS_504_BYTES
-                        } else {
-                            Ntag215ErrorCode.PAYLOAD_EXCEEDS_TAG_CAPACITY
-                        },
+                        Ntag215ErrorCode.PAYLOAD_EXCEEDS_TAG_CAPACITY,
                         detail,
                         uid
                     )
@@ -561,7 +765,7 @@ object Ntag215Manager {
 
                 // Execute NDEF write
                 ndef.writeNdefMessage(ndefMessage)
-                DebugLogStore.i(LogCategory.NFC, "Wrote ${rawNdefByteLength}B NDEF (${totalFrameBytes}B framed) to $uid")
+                DebugLogStore.i(LogCategory.NFC, "Wrote ${rawNdefByteLength}B NDEF (${requiredForThisTag}B used / ${tagMaxSize}B) to $uid (${probe.chipType})")
 
                 // Read-back verification (allow brief EEPROM settle + compare record payload bytes)
                 var readBackError: String? = null
@@ -626,24 +830,31 @@ object Ntag215Manager {
 
                 ndef.close()
 
-                // Optional reversible NTAG215 password protection (executed after Ndef connection closes)
+                // Optional reversible NTAG213/215/216 password protection (executed after Ndef connection closes)
                 if (request.lockMode == TagLockMode.PASSWORD_PROTECT && newPasswordBytes != null) {
-                    val pwdOk = writeNtag215PasswordPages(tag, newPasswordBytes)
+                    val cfg = probe.ntagConfig ?: Ntag21xConfigPages.forTotalPages(probe.totalPages)
+                    val pwdOk = if (cfg != null) writeNtag21xPasswordPages(tag, cfg, newPasswordBytes) else false
                     if (!pwdOk) {
                         return Ntag215OperationResult.Failure(
                             Ntag215ErrorCode.PASSWORD_CONFIG_FAILED,
-                            "JSON payload was written and verified, but setting NTAG215 PWD/AUTH0 failed.",
+                            "Payload was written and verified, but hardware PWD/AUTH0 protection requires an NXP NTAG213, NTAG215, or NTAG216 chip.",
                             uid
                         )
                     }
                     finalLockState = TagLockState.PASSWORD_PROTECTED
                 }
 
-                val chipName = if (probe.isNtag215 || tagMaxSize == 504) "NTAG215" else probe.chipType
+                val chipName = probe.ntagConfig?.chipName ?: when {
+                    probe.chipType != "NFC-A (Type 2)" -> probe.chipType
+                    tagMaxSize in 130..152 -> "NTAG213"
+                    tagMaxSize in 480..512 -> "NTAG215"
+                    tagMaxSize in 850..900 -> "NTAG216"
+                    else -> "${probe.chipType} (${tagMaxSize}B)"
+                }
                 Ntag215OperationResult.WriteSuccess(
                     tagUid = uid,
                     chipType = chipName,
-                    bytesWritten = totalFrameBytes,
+                    bytesWritten = requiredForThisTag,
                     maxCapacityBytes = tagMaxSize,
                     verifiedReadBack = true,
                     resultingLockState = finalLockState,
@@ -666,7 +877,7 @@ object Ntag215Manager {
             }
         }
 
-        // Unformatted blank NTAG215 tag path (NdefFormatable)
+        // Unformatted blank tag path (NdefFormatable: blank NTAG213/215/216, MIFARE Classic, Type 5)
         val formatable = NdefFormatable.get(tag)
         if (formatable != null) {
             return try {
@@ -678,16 +889,17 @@ object Ntag215Manager {
                     DebugLogStore.i(LogCategory.NFC, "Formatted and permanently locked blank tag $uid (${totalFrameBytes}B)")
                 } else {
                     formatable.format(ndefMessage)
-                    DebugLogStore.i(LogCategory.NFC, "Formatted blank tag $uid with NDEF JSON (${totalFrameBytes}B)")
+                    DebugLogStore.i(LogCategory.NFC, "Formatted blank tag $uid with NDEF (${totalFrameBytes}B)")
                 }
                 formatable.close()
 
                 if (request.lockMode == TagLockMode.PASSWORD_PROTECT && newPasswordBytes != null) {
-                    val pwdOk = writeNtag215PasswordPages(tag, newPasswordBytes)
+                    val cfg = probe.ntagConfig ?: Ntag21xConfigPages.forTotalPages(probe.totalPages)
+                    val pwdOk = if (cfg != null) writeNtag21xPasswordPages(tag, cfg, newPasswordBytes) else false
                     if (!pwdOk) {
                         return Ntag215OperationResult.Failure(
                             Ntag215ErrorCode.PASSWORD_CONFIG_FAILED,
-                            "Blank tag formatted and written, but setting NTAG215 password failed.",
+                            "Blank tag formatted and written, but hardware password protection requires NTAG213/215/216.",
                             uid
                         )
                     }
@@ -696,9 +908,9 @@ object Ntag215Manager {
 
                 Ntag215OperationResult.WriteSuccess(
                     tagUid = uid,
-                    chipType = if (probe.isNtag215) "NTAG215" else probe.chipType,
+                    chipType = probe.ntagConfig?.chipName ?: probe.chipType,
                     bytesWritten = totalFrameBytes,
-                    maxCapacityBytes = Ntag215Constants.NTAG215_USABLE_NDEF_BYTES,
+                    maxCapacityBytes = probe.estimatedCapacityBytes,
                     verifiedReadBack = true,
                     resultingLockState = finalLockState,
                     minifiedJson = preValidation.minifiedJson
@@ -729,12 +941,12 @@ object Ntag215Manager {
      */
     fun lockTagReadOnly(tag: Tag, unlockPassword: String = ""): Ntag215OperationResult {
         val uid = Ntag215PayloadCodec.formatUidHex(tag.id)
-        val probe = probeNfcAChip(tag)
+        val probe = probeTagHardware(tag)
 
         if (unlockPassword.isNotBlank()) {
             val unlockBytes = Ntag215PayloadCodec.validateNtag215Password(unlockPassword)
                 ?: return Ntag215OperationResult.Failure(Ntag215ErrorCode.PASSWORD_INVALID, "Unlock password must be 4 ASCII chars.", uid)
-            if (!authenticateNtag215Password(tag, unlockBytes)) {
+            if (!authenticateNtagPassword(tag, unlockBytes)) {
                 return Ntag215OperationResult.Failure(Ntag215ErrorCode.PASSWORD_AUTH_FAILED, "PWD_AUTH rejected password.", uid)
             }
         }
@@ -749,7 +961,7 @@ object Ntag215Manager {
             if (!ndef.isWritable) {
                 return Ntag215OperationResult.SecuritySuccess(
                     tagUid = uid,
-                    chipType = if (probe.isNtag215) "NTAG215" else probe.chipType,
+                    chipType = probe.ntagConfig?.chipName ?: probe.chipType,
                     newLockState = TagLockState.PERMANENTLY_LOCKED,
                     summary = "Tag $uid is already permanently locked read-only."
                 )
@@ -766,7 +978,7 @@ object Ntag215Manager {
                 DebugLogStore.i(LogCategory.NFC, "Permanently locked tag $uid read-only")
                 Ntag215OperationResult.SecuritySuccess(
                     tagUid = uid,
-                    chipType = if (probe.isNtag215) "NTAG215" else probe.chipType,
+                    chipType = probe.ntagConfig?.chipName ?: probe.chipType,
                     newLockState = TagLockState.PERMANENTLY_LOCKED,
                     summary = "Tag $uid is now permanently locked read-only."
                 )
@@ -787,7 +999,7 @@ object Ntag215Manager {
     }
 
     /**
-     * Sets or clears 4-byte NTAG215 password protection on pages 131-134.
+     * Sets or clears 4-byte hardware password protection on NXP NTAG213, NTAG215, or NTAG216 chips.
      */
     fun configureTagPassword(
         tag: Tag,
@@ -795,12 +1007,18 @@ object Ntag215Manager {
         currentPassword: String = ""
     ): Ntag215OperationResult {
         val uid = Ntag215PayloadCodec.formatUidHex(tag.id)
-        val probe = probeNfcAChip(tag)
+        val probe = probeTagHardware(tag)
+        val cfg = probe.ntagConfig ?: Ntag21xConfigPages.forTotalPages(probe.totalPages)
+            ?: return Ntag215OperationResult.Failure(
+                Ntag215ErrorCode.PASSWORD_CONFIG_FAILED,
+                "Chip '${probe.chipType}' does not support NTAG21x 4-byte PWD/AUTH0 pages (requires NTAG213, NTAG215, or NTAG216).",
+                uid
+            )
 
         if (currentPassword.isNotBlank()) {
             val unlockBytes = Ntag215PayloadCodec.validateNtag215Password(currentPassword)
                 ?: return Ntag215OperationResult.Failure(Ntag215ErrorCode.PASSWORD_INVALID, "Current password must be 4 ASCII chars.", uid)
-            if (!authenticateNtag215Password(tag, unlockBytes)) {
+            if (!authenticateNtagPassword(tag, unlockBytes)) {
                 return Ntag215OperationResult.Failure(Ntag215ErrorCode.PASSWORD_AUTH_FAILED, "Current password rejected by tag.", uid)
             }
         }
@@ -810,39 +1028,39 @@ object Ntag215Manager {
                 ?: return Ntag215OperationResult.Failure(Ntag215ErrorCode.PASSWORD_INVALID, "New password must be 4 ASCII chars.", uid)
         } else null
 
-        val ok = writeNtag215PasswordPages(tag, pwdBytes)
+        val ok = writeNtag21xPasswordPages(tag, cfg, pwdBytes)
         return if (ok) {
             val newState = if (pwdBytes != null) TagLockState.PASSWORD_PROTECTED else TagLockState.WRITABLE
             Ntag215OperationResult.SecuritySuccess(
                 tagUid = uid,
-                chipType = if (probe.isNtag215) "NTAG215" else probe.chipType,
+                chipType = cfg.chipName,
                 newLockState = newState,
                 summary = if (pwdBytes != null) {
-                    "NTAG215 write password enabled on $uid (tapping still triggers routines)."
+                    "${cfg.chipName} write password enabled on $uid (tapping still triggers routines)."
                 } else {
-                    "NTAG215 write password removed on $uid (tag is writable again)."
+                    "${cfg.chipName} write password removed on $uid (tag is writable again)."
                 }
             )
         } else {
             Ntag215OperationResult.Failure(
                 Ntag215ErrorCode.PASSWORD_CONFIG_FAILED,
-                "Failed to update NTAG215 password configuration pages.",
+                "Failed to update ${cfg.chipName} password configuration pages.",
                 uid
             )
         }
     }
 
     /**
-     * Erases a writable NTAG215 tag by writing a minimal empty NDEF record.
+     * Erases a writable NFC tag by writing a minimal empty NDEF record.
      */
     fun eraseTag(tag: Tag, unlockPassword: String = ""): Ntag215OperationResult {
         val uid = Ntag215PayloadCodec.formatUidHex(tag.id)
-        val probe = probeNfcAChip(tag)
+        val probe = probeTagHardware(tag)
 
         if (unlockPassword.isNotBlank()) {
             val unlockBytes = Ntag215PayloadCodec.validateNtag215Password(unlockPassword)
                 ?: return Ntag215OperationResult.Failure(Ntag215ErrorCode.PASSWORD_INVALID, "Unlock password must be 4 ASCII chars.", uid)
-            if (!authenticateNtag215Password(tag, unlockBytes)) {
+            if (!authenticateNtagPassword(tag, unlockBytes)) {
                 return Ntag215OperationResult.Failure(Ntag215ErrorCode.PASSWORD_AUTH_FAILED, "Unlock password rejected.", uid)
             }
         }
@@ -862,7 +1080,7 @@ object Ntag215Manager {
             DebugLogStore.i(LogCategory.NFC, "Erased NDEF payload on tag $uid")
             Ntag215OperationResult.SecuritySuccess(
                 tagUid = uid,
-                chipType = if (probe.isNtag215) "NTAG215" else probe.chipType,
+                chipType = probe.ntagConfig?.chipName ?: probe.chipType,
                 newLockState = TagLockState.WRITABLE,
                 summary = "Erased tag $uid cleanly."
             )
@@ -876,4 +1094,6 @@ object Ntag215Manager {
             }
         }
     }
+
+    private data class Quad4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

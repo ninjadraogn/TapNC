@@ -165,7 +165,7 @@ object TapoLanController {
         if (credentials == null || credentials.email.isBlank() || credentials.password.isBlank()) {
             return@withContext TapoCommandResult(
                 succeeded = false,
-                message = "Tapo credentials not saved on this phone yet. Open Light Wizard → TP-Link Tapo and sign in once (saved encrypted on-device, never on the tag)."
+                message = "Tapo credentials not saved on this phone yet. Open Device Presets → TP-Link Tapo and sign in once (saved encrypted on-device, never on the tag)."
             )
         }
 

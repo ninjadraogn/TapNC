@@ -18,17 +18,18 @@ import com.example.automation.TagBehaviorMode
 import com.example.automation.TagRuntimePrefs
 import com.example.automation.TapoCredentialStore
 import com.example.data.ExecutionStatus
+import com.example.data.LocalTapFlowRepository
 import com.example.data.RoutineActionData
+import com.example.data.TapFlowDataStore
 import com.example.data.TapFlowRepository
 import com.example.data.TriggerSource
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
+import com.example.firebase.FirebaseAvailability
 import com.example.firebase.configureAppCheck
 import com.example.nfc.Ntag215Manager
 import com.example.nfc.Ntag215OperationResult
 import com.example.nfc.ParsedRoutinePayload
-import com.google.firebase.Firebase
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -36,7 +37,7 @@ import java.util.Calendar
 
 /**
  * Invisible, zero-animation NFC trampoline Activity that handles external NDEF_DISCOVERED
- * sticker taps in the background WITHOUT opening TapFlow's UI.
+ * sticker taps in the background WITHOUT opening TapNC's UI.
  *
  * Only forwards to [MainActivity] when interactive UI is genuinely required:
  * - Guest Tap Mode encounters an unrecognized or modified sticker (requires trust confirmation)
@@ -60,8 +61,7 @@ class NfcTapTrampolineActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(incomingIntent: Intent?) {
         if (incomingIntent?.action != NfcAdapter.ACTION_NDEF_DISCOVERED) {
-            DebugLogStore.w(
-                LogCategory.NFC,
+            DebugLogStore.security(
                 "Ignored unexpected intent action on background NFC runner",
                 "action=${incomingIntent?.action}"
             )
@@ -71,7 +71,7 @@ class NfcTapTrampolineActivity : ComponentActivity() {
         val tag = extractTagFromIntent(incomingIntent)
         val ndefMsg = extractFirstNdefMessage(incomingIntent)
         if (tag == null || tag.id == null || tag.id.isEmpty() || android.nfc.tech.Ndef.get(tag) == null) {
-            DebugLogStore.w(LogCategory.NFC, "Ignored invalid or non-NDEF tag payload on background NFC runner")
+            DebugLogStore.security("Ignored invalid or non-NDEF tag payload on background NFC runner")
             finishSilently()
             return
         }
@@ -85,10 +85,12 @@ class NfcTapTrampolineActivity : ComponentActivity() {
         lifecycleScope.launch {
             val appCtx = applicationContext
             val prefs = TagRuntimePrefs(appCtx)
-            val signedInUser = Firebase.auth.currentUser
+            val signedInUser = FirebaseAvailability.currentUserOrNull()
+            val isLocalMode = prefs.isLocalOfflineMode()
+            val hasFullMode = signedInUser != null || isLocalMode
 
-            // If signed in and user explicitly turned Silent Background Tap Mode OFF, open MainActivity.
-            if (signedInUser != null && !prefs.isSilentTapMode()) {
+            // If in full mode (signed-in or local) and user explicitly turned Background Tap OFF, open MainActivity.
+            if (hasFullMode && !prefs.isSilentTapMode()) {
                 DebugLogStore.i(LogCategory.NFC, "Silent Background Mode OFF — opening MainActivity for full report")
                 forwardToMainActivity(tag, ndefMsg)
                 return@launch
@@ -112,8 +114,8 @@ class NfcTapTrampolineActivity : ComponentActivity() {
             val parsed = inspection.parsedPayload
             val rawPayload = inspection.decodedJson.orEmpty()
 
-            if (signedInUser == null) {
-                // Guest Tap Mode (no Google Sign-In, zero Firestore access)
+            if (!hasFullMode) {
+                // Guest Tap Mode (no Google Sign-In, not in Local Mode — zero database access)
                 if (parsed == null || (parsed.actions.isEmpty() && parsed.secondaryActions.isEmpty())) {
                     showBriefToast(appCtx, "TapNC • No routine found on this tag")
                     finishSilently()
@@ -122,9 +124,8 @@ class NfcTapTrampolineActivity : ComponentActivity() {
 
                 // Security: unrecognized or tampered stickers MUST open MainActivity for confirmation.
                 if (!prefs.isGuestTagTrusted(inspection.tagUid, rawPayload)) {
-                    DebugLogStore.i(
-                        LogCategory.NFC,
-                        "Guest sticker ${inspection.tagUid} not yet trusted — opening confirmation prompt"
+                    DebugLogStore.security(
+                        "Paused unfamiliar guest sticker ${inspection.tagUid} for user approval"
                     )
                     forwardToMainActivity(tag, ndefMsg)
                     return@launch
@@ -145,14 +146,22 @@ class NfcTapTrampolineActivity : ComponentActivity() {
                     actions = resolvedActions,
                     routineId = null,
                     tagUid = inspection.tagUid,
-                    logToFirestore = false
+                    logToStore = false
                 )
                 finishSilently()
                 return@launch
             }
 
-            // Signed-in Silent Background Execution (zero UI)
-            val repository = TapFlowRepository(appCtx)
+            // Full Silent Background Execution (either Local On-Device Mode or Signed-in Cloud Sync)
+            val repository: TapFlowDataStore = if (isLocalMode || signedInUser == null) {
+                LocalTapFlowRepository.getInstance(appCtx)
+            } else {
+                try {
+                    TapFlowRepository(appCtx)
+                } catch (_: Throwable) {
+                    LocalTapFlowRepository.getInstance(appCtx)
+                }
+            }
 
             // Security: verify the tapped sticker is trusted locally OR matches the user's own
             // Firestore tag catalog (or has a user-defined UID Smart Rule) before silent execution.
@@ -169,9 +178,8 @@ class NfcTapTrampolineActivity : ComponentActivity() {
             }
 
             if (!hasSmartRule && !isLocallyTrusted && !isCatalogTrusted) {
-                DebugLogStore.i(
-                    LogCategory.NFC,
-                    "Unrecognized or modified sticker ${inspection.tagUid} — pausing for user confirmation"
+                DebugLogStore.security(
+                    "Paused unrecognized or modified sticker ${inspection.tagUid} for user confirmation"
                 )
                 forwardToMainActivity(tag, ndefMsg)
                 return@launch
@@ -197,7 +205,7 @@ class NfcTapTrampolineActivity : ComponentActivity() {
                 actions = resolved.actions,
                 routineId = resolved.routineId,
                 tagUid = inspection.tagUid,
-                logToFirestore = true,
+                logToStore = true,
                 repository = repository
             )
             finishSilently()
@@ -212,7 +220,7 @@ class NfcTapTrampolineActivity : ComponentActivity() {
 
     private suspend fun resolveSignedInPlan(
         prefs: TagRuntimePrefs,
-        repository: TapFlowRepository,
+        repository: TapFlowDataStore,
         tagUid: String,
         parsed: ParsedRoutinePayload?
     ): BackgroundPlan? {
@@ -299,13 +307,13 @@ class NfcTapTrampolineActivity : ComponentActivity() {
         actions: List<RoutineActionData>,
         routineId: String?,
         tagUid: String,
-        logToFirestore: Boolean,
-        repository: TapFlowRepository? = null
+        logToStore: Boolean,
+        repository: TapFlowDataStore? = null
     ) {
         DebugLogStore.i(
             LogCategory.EXECUTOR,
             "Invisible background tap running '$routineName' (${actions.size} actions)",
-            "tagUid=$tagUid, guest=${!logToFirestore}"
+            "tagUid=$tagUid, guest=${!logToStore}"
         )
         val report = RoutineExecutor(appCtx).executeRoutine(
             routineName = routineName,
@@ -320,7 +328,7 @@ class NfcTapTrampolineActivity : ComponentActivity() {
 
         showBriefToast(appCtx, "TapNC • ${report.routineName}: ${report.summary}")
 
-        if (logToFirestore && repository != null) {
+        if (logToStore && repository != null) {
             try {
                 repository.recordTagTapped(tagUid)
                 if (!routineId.isNullOrBlank()) {

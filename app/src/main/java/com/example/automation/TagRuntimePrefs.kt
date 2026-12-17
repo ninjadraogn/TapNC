@@ -58,6 +58,15 @@ class TagRuntimePrefs(context: Context) {
     }
 
     /**
+     * When true, TapNC runs completely offline on-device without Google Sign-In or Firebase Firestore.
+     */
+    fun isLocalOfflineMode(): Boolean = prefs.getBoolean(KEY_LOCAL_OFFLINE_MODE, false)
+
+    fun setLocalOfflineMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LOCAL_OFFLINE_MODE, enabled).apply()
+    }
+
+    /**
      * Returns whether the NEXT tap for this tagUid should run State B (true) or State A (false).
      */
     fun getNextToggleState(tagUid: String): Boolean {
@@ -150,6 +159,7 @@ class TagRuntimePrefs(context: Context) {
         private const val PREFS_NAME = "tapflow_runtime_prefs"
         private const val KEY_SILENT_TAP_MODE = "silent_tap_mode"
         private const val KEY_MUTE_TAP_FEEDBACK = "mute_tap_feedback"
+        private const val KEY_LOCAL_OFFLINE_MODE = "local_offline_mode"
         private const val TOGGLE_PREFIX = "toggle_state_"
         private const val RULE_PREFIX = "smart_rule_"
         private const val TRUSTED_GUEST_PREFIX = "trusted_guest_sha256_"

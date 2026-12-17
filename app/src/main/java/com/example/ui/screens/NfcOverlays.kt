@@ -303,7 +303,7 @@ fun NfcResultDialog(
                                 if (isDiagnosing) {
                                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Diagnosing (Flash-Lite)...")
+                                    Text("Diagnosing with AI...")
                                 } else {
                                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))

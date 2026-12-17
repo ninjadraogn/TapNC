@@ -34,14 +34,22 @@ tailrec fun Context?.findActivity(): Activity? = when (this) {
 
 fun attemptAutoSignIn(
     context: Context,
-    credentialManager: CredentialManager,
+    credentialManager: CredentialManager?,
     onAuthSuccess: () -> Unit,
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ): kotlinx.coroutines.Job? {
-    if (Firebase.auth.currentUser != null) {
+    if (!FirebaseAvailability.isFirebaseConfigured(context)) {
+        onUnauthenticated()
+        return null
+    }
+    if (FirebaseAvailability.currentUserOrNull() != null) {
         DebugLogStore.i(LogCategory.AUTH, "Existing Firebase session restored")
         onAuthSuccess()
+        return null
+    }
+    val manager = credentialManager ?: run {
+        onUnauthenticated()
         return null
     }
     val activity = context.findActivity() ?: run {
@@ -49,9 +57,11 @@ fun attemptAutoSignIn(
         return null
     }
     val clientId = try {
-        context.getString(R.string.default_web_client_id)
+        context.getString(R.string.default_web_client_id).takeIf { it.isNotBlank() }
     } catch (e: Exception) {
         DebugLogStore.w(LogCategory.AUTH, "default_web_client_id missing during auto sign-in", throwable = e)
+        null
+    } ?: run {
         onUnauthenticated()
         return null
     }
@@ -66,7 +76,7 @@ fun attemptAutoSignIn(
 
     return scope.launch {
         try {
-            val cred = credentialManager.getCredential(activity, request).credential
+            val cred = manager.getCredential(activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
@@ -77,7 +87,7 @@ fun attemptAutoSignIn(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             DebugLogStore.d(
                 LogCategory.AUTH,
                 "Silent auto sign-in unavailable; showing interactive sign-in",
@@ -90,12 +100,18 @@ fun attemptAutoSignIn(
 
 fun onGoogleSignInClicked(
     context: Context,
-    credentialManager: CredentialManager,
+    credentialManager: CredentialManager?,
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
     onAuthCancelled: (String?) -> Unit = {}
 ): kotlinx.coroutines.Job? {
+    if (!FirebaseAvailability.isFirebaseConfigured(context) || credentialManager == null) {
+        val msg = "Google Sign-In is not available on this device or build. Tap 'Continue Without Google (Local Mode)' to use TapNC offline."
+        DebugLogStore.w(LogCategory.AUTH, msg)
+        onAuthError(msg)
+        return null
+    }
     val activity = context.findActivity() ?: run {
         val msg = "Unable to launch Google Sign-In without an Activity context"
         DebugLogStore.e(LogCategory.AUTH, msg)
@@ -103,10 +119,12 @@ fun onGoogleSignInClicked(
         return null
     }
     val clientId = try {
-        context.getString(R.string.default_web_client_id)
+        context.getString(R.string.default_web_client_id).takeIf { it.isNotBlank() }
     } catch (e: Exception) {
-        val msg = "Google Sign-In configuration missing: default_web_client_id not found"
-        DebugLogStore.e(LogCategory.AUTH, msg, throwable = e)
+        DebugLogStore.e(LogCategory.AUTH, "default_web_client_id not found", throwable = e)
+        null
+    } ?: run {
+        val msg = "Google Sign-In is not configured in this build. Use 'Continue Without Google (Local Mode)' instead."
         onAuthError(msg)
         return null
     }
@@ -146,7 +164,7 @@ fun onGoogleSignInClicked(
         } catch (e: CancellationException) {
             DebugLogStore.d(LogCategory.AUTH, "Google Sign-In coroutine cancelled")
             throw e
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             Log.e("Auth", "Google Sign-In failed", e)
             DebugLogStore.e(
                 LogCategory.AUTH,
@@ -154,26 +172,30 @@ fun onGoogleSignInClicked(
                 e.message,
                 e
             )
-            onAuthError(e.localizedMessage ?: "Sign in failed. Check your network and Google account.")
+            onAuthError(
+                "Google Sign-In isn't available here (${e.localizedMessage ?: e::class.java.simpleName}). You can tap 'Continue Without Google (Local Mode)' to use TapNC without Google services."
+            )
         }
     }
 }
 
 fun signOut(
-    credentialManager: CredentialManager,
+    credentialManager: CredentialManager?,
     scope: CoroutineScope,
     onSignOutComplete: () -> Unit = {}
 ) {
     scope.launch {
         withContext(NonCancellable) {
             try {
-                DebugLogStore.i(LogCategory.AUTH, "Clearing credential state and signing out")
-                credentialManager.clearCredentialState(ClearCredentialStateRequest())
-            } catch (e: Exception) {
+                if (credentialManager != null) {
+                    DebugLogStore.i(LogCategory.AUTH, "Clearing credential state and signing out")
+                    credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                }
+            } catch (e: Throwable) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
                 DebugLogStore.w(LogCategory.AUTH, "Failed to clear credential state", e.message)
             } finally {
-                Firebase.auth.signOut()
+                FirebaseAvailability.signOutSafe()
                 DebugLogStore.i(LogCategory.AUTH, "Signed out of Firebase Auth")
                 onSignOutComplete()
             }

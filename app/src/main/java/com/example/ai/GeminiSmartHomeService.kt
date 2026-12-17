@@ -268,7 +268,7 @@ class GeminiSmartHomeService {
             - NEVER invent fake query-string URLs like "googlehome://assistant?q=..." — Android Google Home ignores them and only opens the app home screen.
             - For voice control via Google Assistant, use target "assistant://voice" with type GOOGLE_HOME.
             - For opening the Google Home app, use target "googlehome://app" with type GOOGLE_HOME.
-            - For automatic silent 1-tap smart light control, use type WEBHOOK with a clear placeholder URL (e.g., https://maker.ifttt.com/trigger/<event>/with/key/<key> or http://192.168.1.50/api/webhook/<id>) and mention in description to set the real key/IP in Light Wizard.
+            - For automatic silent 1-tap smart home control, use type WEBHOOK with a clear placeholder URL (e.g., https://maker.ifttt.com/trigger/<event>/with/key/<key> or http://192.168.1.50/api/webhook/<id>) and mention in description to set the real key/IP in Device Presets.
             - For phone actions, use valid values (volume 0-100, DND 0 or 1, timer seconds).
             Keep labels short so the resulting compact JSON fits well under the NTAG215 ${Ntag215Constants.NTAG215_USABLE_NDEF_BYTES}-byte NDEF limit.
         """.trimIndent()

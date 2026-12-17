@@ -49,6 +49,10 @@ class RoutineExecutor(private val context: Context) {
         TapoCredentialStore(context)
     }
 
+    private val platformVault: SmartHomePlatformVault by lazy {
+        SmartHomePlatformVault(context)
+    }
+
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -215,6 +219,7 @@ class RoutineExecutor(private val context: Context) {
 
                 // 4. General URI — strictly allow only HTTPS web URLs (block tel:, sms:, file:, content:, intent:, javascript:, http:)
                 if (!isAllowedExternalUriScheme(rawTarget)) {
+                    DebugLogStore.security("Blocked unsafe URI scheme", "target=$rawTarget")
                     return@withContext StepExecutionResult(
                         action = action,
                         succeeded = false,
@@ -273,6 +278,28 @@ class RoutineExecutor(private val context: Context) {
         private val FORBIDDEN_CUSTOM_HEADERS = setOf(
             "host", "content-length", "transfer-encoding", "cookie", "connection", "upgrade"
         )
+
+        private val SAFE_PACKAGE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
+        private val BLOCKED_LAUNCH_PACKAGES = setOf(
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.samsung.android.packageinstaller",
+            "com.miui.packageinstaller"
+        )
+
+        /**
+         * Validates an Android package name before launching from an NFC routine.
+         * Rejects malformed strings, self-relaunch loops, and system package installers.
+         */
+        internal fun isSafeLaunchPackage(pkg: String, ownPackageName: String? = null): Boolean {
+            val trimmed = pkg.trim()
+            if (trimmed.length !in 3..128) return false
+            if (!SAFE_PACKAGE_REGEX.matches(trimmed)) return false
+            val lower = trimmed.lowercase()
+            if (lower in BLOCKED_LAUNCH_PACKAGES) return false
+            if (!ownPackageName.isNullOrBlank() && lower == ownPackageName.lowercase()) return false
+            return true
+        }
 
         /**
          * Restricts ACTION_VIEW deep links triggered from NFC tags to safe schemes only.
@@ -409,16 +436,108 @@ class RoutineExecutor(private val context: Context) {
                     latencyMs = System.currentTimeMillis() - startMs
                 )
             }
+            if (url.startsWith("ha://", ignoreCase = true)) {
+                val res = SmartHomePlatformController.executeHomeAssistantUri(url, platformVault)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("alexa://", ignoreCase = true)) {
+                val res = SmartHomePlatformController.executeAlexaUri(context, url, platformVault)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("st://", ignoreCase = true)) {
+                val res = SmartHomePlatformController.executeSmartThingsUri(url, platformVault)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("hubitat://", ignoreCase = true)) {
+                val res = SmartHomePlatformController.executeHubitatUri(url, platformVault)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("openhab://", ignoreCase = true)) {
+                val res = SmartHomePlatformController.executeOpenHabUri(url)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("roku://", ignoreCase = true)) {
+                val res = RokuEcpController.executeRokuUri(url)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("sonos://", ignoreCase = true)) {
+                val res = SonosLanController.executeSonosUri(url)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("wol://", ignoreCase = true)) {
+                val res = WakeOnLanController.executeWolUri(url)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("esphome://", ignoreCase = true)) {
+                val res = EspHomeLanController.executeEspHomeUri(url)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (url.startsWith("switchbot://", ignoreCase = true)) {
+                val res = SmartHomePlatformController.executeSwitchBotUri(url, platformVault)
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = res.succeeded,
+                    message = res.message,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
             if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+                DebugLogStore.security("Blocked webhook with unsupported protocol scheme", "url=$url")
                 return@withContext StepExecutionResult(
                     action = action,
                     succeeded = false,
-                    message = "Invalid target URL (must start with http://, https://, kasa://, or tapo://)",
+                    message = "Invalid target URL (unsupported protocol scheme)",
                     latencyMs = System.currentTimeMillis() - startMs
                 )
             }
             val urlError = validateWebhookUrl(url)
             if (urlError != null) {
+                DebugLogStore.security("Blocked unsafe webhook URL", urlError)
                 return@withContext StepExecutionResult(
                     action = action,
                     succeeded = false,
@@ -430,7 +549,7 @@ class RoutineExecutor(private val context: Context) {
                 return@withContext StepExecutionResult(
                     action = action,
                     succeeded = false,
-                    message = "Placeholder API key detected — open Light Wizard and paste your real key before writing the tag.",
+                    message = "Placeholder API key detected — open Device Presets and paste your real key before writing the tag.",
                     latencyMs = System.currentTimeMillis() - startMs
                 )
             }
@@ -439,12 +558,15 @@ class RoutineExecutor(private val context: Context) {
                 val builder = Request.Builder().url(url)
                 if (action.authHeader.isNotBlank()) {
                     val safeHeader = parseSafeAuthHeader(action.authHeader)
-                        ?: return@withContext StepExecutionResult(
+                    if (safeHeader == null) {
+                        DebugLogStore.security("Blocked invalid or unsafe custom webhook header")
+                        return@withContext StepExecutionResult(
                             action = action,
                             succeeded = false,
                             message = "Blocked invalid or unsafe webhook header",
                             latencyMs = System.currentTimeMillis() - startMs
                         )
+                    }
                     builder.addHeader(safeHeader.first, safeHeader.second)
                 }
                 val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -467,7 +589,7 @@ class RoutineExecutor(private val context: Context) {
                     } else {
                         val hint = when {
                             (response.code == 401 || response.code == 403) && url.contains("maker.ifttt.com", ignoreCase = true) ->
-                                "$method HTTP ${response.code} Unauthorized — invalid IFTTT Webhooks key. Copy your real key from ifttt.com/maker_webhooks/settings in Light Wizard."
+                                "$method HTTP ${response.code} Unauthorized — invalid IFTTT Webhooks key. Copy your real key from ifttt.com/maker_webhooks/settings in Device Presets."
                             response.code == 401 || response.code == 403 ->
                                 "$method HTTP ${response.code} Unauthorized — check your API key, Bearer token, or bridge username."
                             response.code == 404 ->
@@ -602,6 +724,15 @@ class RoutineExecutor(private val context: Context) {
                     action = action,
                     succeeded = false,
                     message = "App package name is empty",
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            }
+            if (!isSafeLaunchPackage(pkg, context.packageName)) {
+                DebugLogStore.security("Blocked disallowed app launch target", "pkg=$pkg")
+                return@withContext StepExecutionResult(
+                    action = action,
+                    succeeded = false,
+                    message = "Blocked invalid or restricted app package '$pkg'",
                     latencyMs = System.currentTimeMillis() - startMs
                 )
             }

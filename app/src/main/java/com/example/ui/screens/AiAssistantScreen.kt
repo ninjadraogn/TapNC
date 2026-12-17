@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -54,6 +55,9 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.TextButton
+import com.example.ai.AiProviderSettings
+import com.example.ai.AiProviderType
 import com.example.ui.AiChatUiState
 import com.example.ui.ChatUiMessage
 import com.example.ui.components.HelpInfoButton
@@ -63,6 +67,8 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 @Composable
 fun AiAssistantScreen(
     chatState: AiChatUiState,
+    aiSettings: AiProviderSettings = AiProviderSettings(),
+    onOpenAiSettings: () -> Unit = {},
     onSendPrompt: (String) -> Unit,
     onLoadJsonToWriter: (String) -> Unit
 ) {
@@ -125,25 +131,42 @@ fun AiAssistantScreen(
                     )
                 }
                 Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "TapNC Studio AI",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Design smart-light webhooks, toggle tags, and compact JSON",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "TapNC Studio AI",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (aiSettings.provider == AiProviderType.DISABLED) {
+                                "AI is off — tap Switch to pick a provider"
+                            } else {
+                                "${aiSettings.provider.displayName} • ${aiSettings.effectiveModel()}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TextButton(
+                        onClick = onOpenAiSettings,
+                        modifier = Modifier.testTag("ai_change_provider_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Change AI provider",
+                            tint = AmbientViolet,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Switch", color = AmbientViolet, style = MaterialTheme.typography.labelLarge)
+                    }
+                    HelpInfoButton(
+                        title = "TapNC Studio AI",
+                        body = "Use Built-in Gemini, OpenAI, Anthropic Claude, OpenRouter, a direct Gemini API key, or a self-hosted Ollama server to design NFC scenes, troubleshoot tag errors, or shrink JSON under 504 bytes. Tap 'Switch' anytime to change AI providers.",
+                        testTag = "help_ai_studio"
                     )
                 }
-                HelpInfoButton(
-                    title = "TapNC Studio AI",
-                    body = "Ask Gemini to design NFC scenes, troubleshoot why a tag failed, or shrink large JSON payloads so they fit inside an NTAG215 tag's 504-byte limit. When Gemini replies with JSON, tap 'Load into Writer' to program it right away.",
-                    testTag = "help_ai_studio"
-                )
             }
-        }
 
         // Scrollable chat thread
         LazyColumn(

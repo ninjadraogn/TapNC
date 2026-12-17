@@ -232,7 +232,7 @@ fun RoutinesScreen(
                         accentGlow = MaterialTheme.colorScheme.error
                     ) {
                         Text(
-                            text = "Cloud Sync Issue",
+                            text = "Routine Storage Issue",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -274,7 +274,7 @@ fun RoutinesScreen(
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
-                                        text = "Pick a Smart Light Preset or ask Gemini AI to build a one-tap room scene.",
+                                        text = "Pick a Smart Light Preset or ask AI to build a one-tap room scene.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

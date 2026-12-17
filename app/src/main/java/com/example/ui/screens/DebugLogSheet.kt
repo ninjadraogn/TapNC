@@ -1,11 +1,15 @@
 package com.example.ui.screens
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,7 +29,11 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -66,6 +75,12 @@ fun DebugLogBottomSheet(
 
     var selectedCategory by remember { mutableStateOf<LogCategory?>(null) }
     var errorsOnly by remember { mutableStateOf(false) }
+    var privacySafeExport by remember { mutableStateOf(true) }
+    var showSecurityGuide by remember { mutableStateOf(false) }
+
+    val securityEventCount = remember(allEntries) {
+        allEntries.count { it.category == LogCategory.SECURITY }
+    }
 
     val filteredEntries = remember(allEntries, selectedCategory, errorsOnly) {
         allEntries.filter { entry ->
@@ -84,7 +99,7 @@ fun DebugLogBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.88f)
+                .fillMaxHeight(0.90f)
                 .padding(horizontal = 16.dp)
         ) {
             Row(
@@ -107,7 +122,7 @@ fun DebugLogBottomSheet(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "${allEntries.size} events captured • NFC, Executor, Cloud & AI",
+                            text = "${allEntries.size} events • $securityEventCount security alerts • Hardened plain text",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -125,7 +140,103 @@ fun DebugLogBottomSheet(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Hardened Log Security & Privacy Export Panel
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = "Privacy-Safe Export (Mask IPs & IDs)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (privacySafeExport) {
+                                        "Safe for GitHub/public sharing: hides secrets, LAN IPs, MACs, Tag UIDs & User IDs"
+                                    } else {
+                                        "Local debug mode: secrets still hidden, but LAN IPs & Tag UIDs remain visible"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = privacySafeExport,
+                            onCheckedChange = { privacySafeExport = it },
+                            modifier = Modifier.testTag("privacy_safe_export_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showSecurityGuide = !showSecurityGuide }
+                            .padding(vertical = 8.dp)
+                            .testTag("toggle_log_security_info"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.Security,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "How TapNC protects this log from malicious tags",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Icon(
+                            imageVector = if (showSecurityGuide) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (showSecurityGuide) "Hide security details" else "Show security details",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    if (showSecurityGuide) {
+                        Text(
+                            text = "• Read-only plain text: Log entries never execute code, render HTML, or create clickable links.\n" +
+                                "• Anti-spoofing & injection guard: Strips terminal escape sequences, hidden Unicode direction overrides, forged newlines, and spreadsheet formula prefixes (=, +, -, @) from untrusted NFC tags.\n" +
+                                "• Secret stripping: Automatically redacts API keys, Bearer/Basic auth headers, SwitchBot signatures, URL passwords, and emails before storing or sharing.\n" +
+                                "• Security audit filter: Select the SECURITY chip below to inspect any blocked unfamiliar sticker, disallowed URL scheme, or blocked network target.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Copy / Share / Clear action bar
             Row(
@@ -134,10 +245,24 @@ fun DebugLogBottomSheet(
             ) {
                 Button(
                     onClick = {
-                        val report = DebugLogStore.buildDiagnosticReport(context)
+                        val report = DebugLogStore.buildDiagnosticReport(
+                            context = context,
+                            privacySafeExport = privacySafeExport
+                        )
                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        clipboard.setPrimaryClip(ClipData.newPlainText("TapNC Debug Log", report))
-                        Toast.makeText(context, "Diagnostic log copied to clipboard", Toast.LENGTH_SHORT).show()
+                        val clip = ClipData.newPlainText("TapNC Debug Log", report)
+                        if (!privacySafeExport && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            clip.description.extras = PersistableBundle().apply {
+                                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                            }
+                        }
+                        clipboard.setPrimaryClip(clip)
+                        val msg = if (privacySafeExport) {
+                            "Privacy-safe diagnostic log copied"
+                        } else {
+                            "Local diagnostic log copied (sensitive clipboard)"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -154,7 +279,10 @@ fun DebugLogBottomSheet(
 
                 OutlinedButton(
                     onClick = {
-                        val report = DebugLogStore.buildDiagnosticReport(context)
+                        val report = DebugLogStore.buildDiagnosticReport(
+                            context = context,
+                            privacySafeExport = privacySafeExport
+                        )
                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
                             putExtra(Intent.EXTRA_SUBJECT, "TapNC Diagnostic Debug Log")
@@ -207,10 +335,15 @@ fun DebugLogBottomSheet(
                     label = { Text("Warn/Err") }
                 )
                 LogCategory.entries.forEach { cat ->
+                    val labelText = if (cat == LogCategory.SECURITY && securityEventCount > 0) {
+                        "${cat.label} ($securityEventCount)"
+                    } else {
+                        cat.label
+                    }
                     FilterChip(
                         selected = selectedCategory == cat,
                         onClick = { selectedCategory = if (selectedCategory == cat) null else cat },
-                        label = { Text(cat.label) }
+                        label = { Text(labelText) }
                     )
                 }
             }
@@ -227,7 +360,11 @@ fun DebugLogBottomSheet(
                         .padding(vertical = 20.dp)
                 ) {
                     Text(
-                        text = "No matching diagnostic events yet. Interact with NFC tags, routines, or AI to capture live traces.",
+                        text = if (selectedCategory == LogCategory.SECURITY) {
+                            "No security alerts recorded. Blocked unfamiliar stickers, disallowed URI schemes, or unsafe network targets appear here."
+                        } else {
+                            "No matching diagnostic events yet. Interact with NFC tags, routines, or AI to capture live traces."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(16.dp)
@@ -252,17 +389,23 @@ fun DebugLogBottomSheet(
 
 @Composable
 private fun DebugLogRow(entry: DebugLogEntry) {
-    val levelColor = when (entry.level) {
-        LogLevel.ERROR -> MaterialTheme.colorScheme.error
-        LogLevel.WARN -> MaterialTheme.colorScheme.tertiary
-        LogLevel.INFO -> MaterialTheme.colorScheme.secondary
-        LogLevel.DEBUG -> MaterialTheme.colorScheme.primary
+    val isSecurity = entry.category == LogCategory.SECURITY
+    val levelColor = when {
+        entry.level == LogLevel.ERROR -> MaterialTheme.colorScheme.error
+        isSecurity -> MaterialTheme.colorScheme.tertiary
+        entry.level == LogLevel.WARN -> MaterialTheme.colorScheme.tertiary
+        entry.level == LogLevel.INFO -> MaterialTheme.colorScheme.secondary
+        else -> MaterialTheme.colorScheme.primary
     }
 
     Surface(
         shape = MaterialTheme.shapes.small,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, levelColor.copy(alpha = 0.35f)),
+        color = if (isSecurity) {
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        border = BorderStroke(1.dp, levelColor.copy(alpha = if (isSecurity) 0.55f else 0.35f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(10.dp)) {
@@ -271,11 +414,22 @@ private fun DebugLogRow(entry: DebugLogEntry) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "[${entry.level.tag}] ${entry.category.label}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                    color = levelColor
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (isSecurity) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = "Security event",
+                            tint = levelColor,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    Text(
+                        text = "[${entry.level.tag}] ${entry.category.label}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = levelColor
+                    )
+                }
                 Text(
                     text = entry.formattedTime,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),

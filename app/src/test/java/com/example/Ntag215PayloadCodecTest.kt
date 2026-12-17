@@ -394,4 +394,107 @@ class Ntag215PayloadCodecTest {
         assertNotNull(com.example.automation.RoutineExecutor.validateWebhookUrl("http://0x7f000001/internal"))
         assertNotNull(com.example.automation.RoutineExecutor.validateWebhookUrl("http://0177.0.0.1/internal"))
     }
+
+    @Test
+    fun smartHomePlatformBuildersStayUnder504BytesWithZeroTokens() {
+        // 1. Home Assistant Direct Entity, Tag Event, and Companion URL
+        val haLight = SmartLightPresetBuilder.buildHomeAssistantService(
+            label = "Bedroom Light",
+            entityId = "light.bedroom",
+            variant = LightActionVariant.TOGGLE,
+            includeOppositePair = true
+        )
+        assertEquals("ha://call/light/toggle?entity=light.bedroom", haLight.primaryAction.target)
+        assertNull(haLight.secondaryAction)
+
+        val haScene = SmartLightPresetBuilder.buildHomeAssistantService(
+            label = "Movie Night",
+            entityId = "scene.movie_night",
+            variant = LightActionVariant.OFF,
+            includeOppositePair = true
+        )
+        assertEquals("ha://call/scene/turn_on?entity=scene.movie_night", haScene.primaryAction.target)
+        assertNull(haScene.secondaryAction)
+
+        val haTag = SmartLightPresetBuilder.buildHomeAssistantTagEvent("Nightstand", "bedroom_tag_1")
+        assertEquals("ha://tag/bedroom_tag_1", haTag.primaryAction.target)
+
+        val haCompanion = SmartLightPresetBuilder.buildHomeAssistantCompanionUrl("HA Tag", "bedroom_tag_1")
+        assertEquals("https://www.home-assistant.io/tag/bedroom_tag_1", haCompanion.primaryAction.target)
+        assertTrue(Ntag215PayloadCodec.validateUniversalUriPayload(haCompanion.primaryAction.target).canWrite)
+
+        // 2. Amazon Alexa Voice Monkey & Open App
+        val alexaVm = SmartLightPresetBuilder.buildAlexaVoiceMonkey(
+            label = "Bedtime",
+            deviceId = "bedroom-routine",
+            secondaryDeviceId = "morning-routine",
+            announcement = "Goodnight"
+        )
+        assertEquals("alexa://voicemonkey/bedroom-routine?text=Goodnight", alexaVm.primaryAction.target)
+        assertEquals("alexa://voicemonkey/morning-routine", alexaVm.secondaryAction?.target)
+
+        val alexaApp = SmartLightPresetBuilder.buildAlexaOpenApp("Alexa")
+        assertEquals("alexa://app", alexaApp.primaryAction.target)
+
+        // 3. Samsung SmartThings Device & Scene
+        val stDev = SmartLightPresetBuilder.buildSmartThings(
+            label = "Living Lamp",
+            itemId = "dev-uuid-1234",
+            isScene = false,
+            variant = LightActionVariant.TOGGLE,
+            includeOppositePair = true
+        )
+        assertEquals("st://device/dev-uuid-1234/toggle", stDev.primaryAction.target)
+
+        val stScene = SmartLightPresetBuilder.buildSmartThings(
+            label = "All Off",
+            itemId = "scene-uuid-9999",
+            isScene = true,
+            variant = LightActionVariant.OFF,
+            includeOppositePair = true
+        )
+        assertEquals("st://scene/scene-uuid-9999", stScene.primaryAction.target)
+        assertNull(stScene.secondaryAction)
+
+        // 4. Hubitat Maker API & openHAB
+        val hubitat = SmartLightPresetBuilder.buildHubitat("Hall Light", "42", LightActionVariant.TOGGLE, false)
+        assertEquals("hubitat://42/toggle", hubitat.primaryAction.target)
+
+        val openHab = SmartLightPresetBuilder.buildOpenHab("Porch", "192.168.1.30:8080", "Porch_Light", LightActionVariant.TOGGLE, false)
+        assertEquals("openhab://192.168.1.30:8080/Porch_Light/TOGGLE", openHab.primaryAction.target)
+
+        // Combined multi-platform NFC sticker fits well within 504B NTAG215 budget with zero credentials
+        val multiJson = Ntag215PayloadCodec.buildCompactRoutineJson(
+            routineName = "Goodnight",
+            actions = listOf(haLight.primaryAction, alexaVm.primaryAction, hubitat.primaryAction)
+        )
+        val validation = Ntag215PayloadCodec.validateJsonPayload(
+            rawJson = multiJson,
+            includeAar = true,
+            aarPackageName = "com.aistudio.tapflow.qkznvx"
+        )
+        assertTrue("Expected multi-platform NTAG215 payload under 504B", validation.canWrite)
+        assertFalse(multiJson.contains("Bearer"))
+        assertFalse(multiJson.contains("access_token"))
+    }
+
+    @Test
+    fun aiProviderUrlValidationAndSecretRedactionEnforceSecurityBoundaries() {
+        // AI base URL validation: HTTPS allowed, local LAN Ollama HTTP allowed, public HTTP / metadata / userinfo blocked
+        assertNull(com.example.ai.AiProviderConfigStore.validateBaseUrl("https://api.openai.com/v1", allowPrivateHttp = false))
+        assertNull(com.example.ai.AiProviderConfigStore.validateBaseUrl("http://192.168.1.50:11434/v1", allowPrivateHttp = true))
+        assertNotNull(com.example.ai.AiProviderConfigStore.validateBaseUrl("http://api.openai.com/v1", allowPrivateHttp = false))
+        assertNotNull(com.example.ai.AiProviderConfigStore.validateBaseUrl("http://169.254.169.254/v1", allowPrivateHttp = true))
+        assertNotNull(com.example.ai.AiProviderConfigStore.validateBaseUrl("https://user:pass@api.openai.com/v1", allowPrivateHttp = false))
+        assertNotNull(com.example.ai.AiProviderConfigStore.validateBaseUrl("file:///etc/passwd", allowPrivateHttp = true))
+
+        // DebugLogStore redacts OpenAI, Anthropic, OpenRouter, Gemini, and Hubitat access_token secrets
+        val leaky = "err sk-proj-ABCDEF1234567890 sk-ant-api03-SECRET9999999999 sk-or-v1-OPENROUTER123456789 AIzaSyD1234567890abcdef1234567890 ?access_token=hubitatSecret123"
+        val clean = com.example.diagnostics.DebugLogStore.redactSensitiveData(leaky)
+        assertFalse(clean.contains("ABCDEF1234567890"))
+        assertFalse(clean.contains("SECRET9999999999"))
+        assertFalse(clean.contains("OPENROUTER123456789"))
+        assertFalse(clean.contains("AIzaSyD1234567890"))
+        assertFalse(clean.contains("hubitatSecret123"))
+    }
 }

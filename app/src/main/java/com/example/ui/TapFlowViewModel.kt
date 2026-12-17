@@ -10,7 +10,11 @@ import android.os.VibratorManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import android.widget.Toast
-import com.example.ai.GeminiSmartHomeService
+import com.example.ai.AiChatTurn
+import com.example.ai.AiProviderConfigStore
+import com.example.ai.AiProviderSettings
+import com.example.ai.AiProviderType
+import com.example.ai.MultiProviderAiService
 import com.example.automation.BuiltPresetPair
 import com.example.automation.RoutineExecutionReport
 import com.example.automation.RoutineExecutor
@@ -24,10 +28,11 @@ import com.example.data.NfcTagDocument
 import com.example.data.RoutineActionData
 import com.example.data.RoutineDocument
 import com.example.data.TagLockState
-import com.example.data.TapFlowRepository
+import com.example.data.TapFlowDataStore
 import com.example.data.TriggerSource
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
+import com.example.nfc.NfcTagProfile
 import com.example.nfc.Ntag215Constants
 import com.example.nfc.Ntag215Inspection
 import com.example.nfc.Ntag215Manager
@@ -37,8 +42,6 @@ import com.example.nfc.Ntag215WriteRequest
 import com.example.nfc.PayloadValidationResult
 import com.example.nfc.TagCompatibilityMode
 import com.example.nfc.TagLockMode
-import com.google.firebase.ai.type.Content
-import com.google.firebase.ai.type.content
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +105,7 @@ data class WriterDraftState(
     val rawJsonMode: Boolean = false,
     val rawJsonText: String = "",
     val compatibilityMode: TagCompatibilityMode = TagCompatibilityMode.TAPFLOW_ANDROID,
+    val targetTagProfile: NfcTagProfile = NfcTagProfile.NTAG215,
     val universalUriCandidate: String? = null,
     val universalUriIssue: String? = null,
     val includeAar: Boolean = true,
@@ -128,7 +132,7 @@ data class AiChatUiState(
         ChatUiMessage(
             id = 1L,
             fromUser = false,
-            text = "Hello! I'm **TapNC Architect**. Describe any smart home scene you want on an NTAG215 tag, paste an oversized JSON payload to compress under 504 bytes, or ask about Google Home & webhook automations."
+            text = "Hello! I'm **TapNC Architect**. Describe any smart home scene you want (lights, TV, audio, thermostat, blinds, Wake-on-LAN, or phone routines) for NTAG213/215/216 or other NFC tags, or paste an oversized JSON payload to compress it."
         )
     ),
     val sending: Boolean = false,
@@ -137,13 +141,19 @@ data class AiChatUiState(
 
 class TapFlowViewModel(
     private val appContext: Context,
-    private val repository: TapFlowRepository,
+    private val repository: TapFlowDataStore,
     private val executor: RoutineExecutor = RoutineExecutor(appContext),
-    private val geminiService: GeminiSmartHomeService = GeminiSmartHomeService()
+    private val aiConfigStore: AiProviderConfigStore = AiProviderConfigStore(appContext),
+    private val aiService: MultiProviderAiService = MultiProviderAiService(appContext, aiConfigStore)
 ) : ViewModel() {
+
+    val isCloudSynced: Boolean = repository.isCloudSynced
 
     private val appPackageName = appContext.packageName
     private val runtimePrefs = TagRuntimePrefs(appContext)
+
+    private val _aiSettings = MutableStateFlow(aiConfigStore.loadSettings())
+    val aiSettings: StateFlow<AiProviderSettings> = _aiSettings.asStateFlow()
 
     private val _silentTapMode = MutableStateFlow(runtimePrefs.isSilentTapMode())
     val silentTapMode: StateFlow<Boolean> = _silentTapMode.asStateFlow()
@@ -243,14 +253,57 @@ class TapFlowViewModel(
         val source: TriggerSource
     )
 
-    // --- Gemini Multi-turn Chat State ---
-    private val chatHistory = mutableListOf<Content>()
+    // --- Multi-Provider AI Multi-turn Chat State ---
+    private val chatHistory = mutableListOf<AiChatTurn>()
     private var nextChatId = 2L
     private val _chatState = MutableStateFlow(AiChatUiState())
     val chatState: StateFlow<AiChatUiState> = _chatState.asStateFlow()
 
     init {
         recomputeDraftValidation()
+    }
+
+    fun loadAiSettingsForProvider(provider: AiProviderType): AiProviderSettings {
+        return aiConfigStore.loadSettingsFor(provider)
+    }
+
+    fun saveAiProviderConfig(
+        provider: AiProviderType,
+        baseUrl: String,
+        model: String,
+        newApiKey: String?
+    ): String? {
+        if (provider.supportsCustomBaseUrl) {
+            val err = AiProviderConfigStore.validateBaseUrl(
+                rawUrl = baseUrl,
+                allowPrivateHttp = provider == AiProviderType.OLLAMA_LOCAL
+            )
+            if (err != null) return err
+        }
+        val updated = aiConfigStore.saveConfig(
+            provider = provider,
+            baseUrl = baseUrl,
+            model = model,
+            newApiKey = newApiKey
+        )
+        _aiSettings.value = updated
+        DebugLogStore.i(
+            LogCategory.AI,
+            "AI provider set to ${updated.provider.displayName}",
+            "model=${updated.effectiveModel()}"
+        )
+        _snackbarMessage.value = if (updated.provider == AiProviderType.DISABLED) {
+            "AI features turned off"
+        } else {
+            "AI set to ${updated.provider.displayName} (${updated.effectiveModel()})"
+        }
+        return null
+    }
+
+    fun clearAiApiKey(provider: AiProviderType) {
+        aiConfigStore.clearApiKey(provider)
+        _aiSettings.value = aiConfigStore.loadSettings()
+        DebugLogStore.i(LogCategory.AI, "Cleared saved API key for ${provider.displayName}")
     }
 
     fun setSilentTapMode(enabled: Boolean) {
@@ -415,11 +468,22 @@ class TapFlowViewModel(
         appendToExisting: Boolean = false
     ) {
         _writerState.update { current ->
+            val incomingPrimary = preset.allPrimaryActions()
+            val resolvedName = if (current.routineName == "Goodnight Home" || !appendToExisting && preset.suggestedName != null) {
+                preset.suggestedName ?: preset.primaryAction.label
+            } else {
+                current.routineName
+            }
+            val resolvedRoom = if (!appendToExisting && preset.suggestedRoom != null) {
+                preset.suggestedRoom
+            } else {
+                current.room
+            }
             val next = if (enableTogglePair && preset.secondaryAction != null) {
                 val nextPrimary = if (appendToExisting) {
-                    (current.actions + preset.primaryAction).take(12)
+                    (current.actions + incomingPrimary).take(12)
                 } else {
-                    listOf(preset.primaryAction)
+                    incomingPrimary
                 }
                 val nextSecondary = if (appendToExisting) {
                     (current.secondaryActions + preset.secondaryAction).take(8)
@@ -427,7 +491,8 @@ class TapFlowViewModel(
                     listOf(preset.secondaryAction)
                 }
                 current.copy(
-                    routineName = if (current.routineName == "Goodnight Home") preset.primaryAction.label else current.routineName,
+                    routineName = resolvedName,
+                    room = resolvedRoom,
                     behaviorMode = TagBehaviorMode.TOGGLE,
                     actions = nextPrimary,
                     secondaryActions = nextSecondary,
@@ -435,17 +500,18 @@ class TapFlowViewModel(
                     aiStatusMessage = if (appendToExisting) {
                         "Added ${preset.primaryAction.label} to Toggle scene (${nextPrimary.size} steps)"
                     } else {
-                        "Ready: On ↔ Off Toggle (${preset.primaryAction.label} / ${preset.secondaryAction.label})"
+                        "Ready: Toggle (${preset.primaryAction.label} / ${preset.secondaryAction.label})"
                     }
                 )
             } else {
                 val nextPrimary = if (appendToExisting) {
-                    (current.actions + preset.primaryAction).take(12)
+                    (current.actions + incomingPrimary).take(12)
                 } else {
-                    listOf(preset.primaryAction)
+                    incomingPrimary
                 }
                 current.copy(
-                    routineName = if (current.routineName == "Goodnight Home") preset.primaryAction.label else current.routineName,
+                    routineName = resolvedName,
+                    room = resolvedRoom,
                     behaviorMode = if (appendToExisting) current.behaviorMode else TagBehaviorMode.STANDARD,
                     actions = nextPrimary,
                     secondaryActions = if (appendToExisting) current.secondaryActions else emptyList(),
@@ -453,7 +519,7 @@ class TapFlowViewModel(
                     aiStatusMessage = if (appendToExisting) {
                         "Added ${preset.primaryAction.label} (${nextPrimary.size} steps on this tag)"
                     } else {
-                        "Ready: ${preset.primaryAction.label}"
+                        "Ready: ${preset.suggestedName ?: preset.primaryAction.label} (${nextPrimary.size} step${if (nextPrimary.size == 1) "" else "s"})"
                     }
                 )
             }
@@ -495,7 +561,8 @@ class TapFlowViewModel(
             val validation = Ntag215PayloadCodec.validateJsonPayload(
                 rawJson = text,
                 includeAar = current.includeAar,
-                aarPackageName = appPackageName
+                aarPackageName = appPackageName,
+                maxCapacityBytes = current.targetTagProfile.capacityBytes
             )
             current.copy(
                 rawJsonMode = true,
@@ -510,8 +577,28 @@ class TapFlowViewModel(
         _writerState.update { current ->
             val next = current.copy(
                 compatibilityMode = mode,
-                includeAar = if (mode == TagCompatibilityMode.TAPFLOW_ANDROID) true else current.includeAar,
+                includeAar = if (mode == TagCompatibilityMode.TAPFLOW_ANDROID) {
+                    current.targetTagProfile != NfcTagProfile.NTAG213
+                } else {
+                    current.includeAar
+                },
                 rawJsonMode = if (mode == TagCompatibilityMode.UNIVERSAL_WEB_LINK) false else current.rawJsonMode
+            )
+            syncAndValidate(next)
+        }
+    }
+
+    fun setTargetTagProfile(profile: NfcTagProfile) {
+        _writerState.update { current ->
+            val adjustedAar = when {
+                profile == NfcTagProfile.NTAG213 -> false
+                current.targetTagProfile == NfcTagProfile.NTAG213 &&
+                    current.compatibilityMode == TagCompatibilityMode.TAPFLOW_ANDROID -> true
+                else -> current.includeAar
+            }
+            val next = current.copy(
+                targetTagProfile = profile,
+                includeAar = adjustedAar
             )
             syncAndValidate(next)
         }
@@ -557,7 +644,8 @@ class TapFlowViewModel(
             val validation = Ntag215PayloadCodec.validateJsonPayload(
                 rawJson = rawText,
                 includeAar = current.includeAar,
-                aarPackageName = appPackageName
+                aarPackageName = appPackageName,
+                maxCapacityBytes = current.targetTagProfile.capacityBytes
             )
             current.copy(
                 editingRoutineId = routine.id,
@@ -609,7 +697,8 @@ class TapFlowViewModel(
             val validation = Ntag215PayloadCodec.validateJsonPayload(
                 rawJson = next.rawJsonText,
                 includeAar = next.includeAar,
-                aarPackageName = appPackageName
+                aarPackageName = appPackageName,
+                maxCapacityBytes = next.targetTagProfile.capacityBytes
             )
             next.copy(validation = validation)
         }
@@ -637,7 +726,10 @@ class TapFlowViewModel(
         if (state.compatibilityMode == TagCompatibilityMode.UNIVERSAL_WEB_LINK) {
             val (candidateUrl, issueMsg) = resolveUniversalWebLinkCandidate(state.actions)
             val validation = if (candidateUrl != null && issueMsg == null) {
-                Ntag215PayloadCodec.validateUniversalUriPayload(url = candidateUrl)
+                Ntag215PayloadCodec.validateUniversalUriPayload(
+                    url = candidateUrl,
+                    maxCapacityBytes = state.targetTagProfile.capacityBytes
+                )
             } else {
                 PayloadValidationResult(
                     validJson = false,
@@ -648,9 +740,10 @@ class TapFlowViewModel(
                     aarBytes = 0,
                     tlvOverheadBytes = 0,
                     totalNdefBytes = 0,
+                    maxAllowedBytes = state.targetTagProfile.capacityBytes,
                     errorCode = com.example.nfc.Ntag215ErrorCode.UNIVERSAL_URI_UNSUPPORTED,
                     errorMessage = issueMsg
-                        ?: "Add an IFTTT Webhook or GET URL (or switch to Android TapNC mode)."
+                        ?: "Add an IFTTT Webhook, Tasmota, Shelly, or GET URL (or switch to Android TapNC mode)."
                 )
             }
             return state.copy(
@@ -664,7 +757,8 @@ class TapFlowViewModel(
         val validation = Ntag215PayloadCodec.validateJsonPayload(
             rawJson = json,
             includeAar = state.includeAar,
-            aarPackageName = appPackageName
+            aarPackageName = appPackageName,
+            maxCapacityBytes = state.targetTagProfile.capacityBytes
         )
         return state.copy(
             rawJsonText = json,
@@ -676,7 +770,7 @@ class TapFlowViewModel(
 
     private fun resolveUniversalWebLinkCandidate(actions: List<RoutineActionData>): Pair<String?, String?> {
         if (actions.isEmpty()) {
-            return null to "Add an IFTTT Webhook or Shelly GET step using Light Wizard to create a zero-app web link tag."
+            return null to "Add a Home Assistant Companion Tag URL, Alexa Routine URL, IFTTT Webhook, Tasmota, or Shelly GET step via Smart Home Wizard to create a zero-app web link tag."
         }
         val getCompatible = actions.firstOrNull { act ->
             val url = act.target.trim()
@@ -684,7 +778,8 @@ class TapFlowViewModel(
             val isHttp = lower.startsWith("https://") || lower.startsWith("http://")
             if (!isHttp) return@firstOrNull false
             val isIfttt = lower.contains("maker.ifttt.com/trigger/")
-            val isGet = act.method.equals("GET", ignoreCase = true) || (isIfttt && act.payload.isBlank())
+            val isHaTagUrl = lower.startsWith("https://www.home-assistant.io/tag/")
+            val isGet = act.method.equals("GET", ignoreCase = true) || isHaTagUrl || (isIfttt && act.payload.isBlank())
             isGet
         }
         if (getCompatible != null) {
@@ -694,15 +789,18 @@ class TapFlowViewModel(
             return url to null
         }
 
-        val hasLocalSmartBulb = actions.any { act ->
+        val hasDirectAppProtocol = actions.any { act ->
             val t = act.target.trim().lowercase()
-            t.startsWith("kasa://") || t.startsWith("tapo://")
+            t.startsWith("kasa://") || t.startsWith("tapo://") || t.startsWith("ha://") ||
+                t.startsWith("alexa://") || t.startsWith("st://") || t.startsWith("hubitat://") ||
+                t.startsWith("openhab://") || t.startsWith("roku://") || t.startsWith("sonos://") ||
+                t.startsWith("wol://") || t.startsWith("switchbot://") || t.startsWith("esphome://")
         }
-        if (hasLocalSmartBulb) {
-            return null to "Direct Kasa & Tapo Wi-Fi lights use encrypted local packets that a phone's built-in browser can't send. For other Android phones, use 'Android (TapNC)' (Guest Mode needs no sign-in). For iPhones or zero-app taps, open Light Wizard and pick IFTTT Webhook (linked to Kasa, Tapo, or Aqara)."
+        if (hasDirectAppProtocol) {
+            return null to "Direct LAN, Wake-on-LAN, Roku, Sonos, SwitchBot, Home Assistant API, Alexa, SmartThings, Hubitat & openHAB actions are executed by TapNC. Use 'Android (TapNC)' mode, OR for iPhone / zero-app taps choose Home Assistant 'HA App URL', Alexa 'Routine URL', Tasmota/Shelly GET, or IFTTT Webhook."
         }
 
-        return null to "Your current steps use a POST JSON body or app action that a phone browser can't open directly. Use 'Android (TapNC)' mode, or add an IFTTT Webhook / Shelly GET step via Light Wizard."
+        return null to "Your current steps use a POST JSON body or phone action that a phone browser can't open directly. Use 'Android (TapNC)' mode, or add a Home Assistant Tag URL, Alexa Routine URL, Tasmota/Shelly GET, or IFTTT Webhook."
     }
 
     // --- Cloud Routine Save / Delete ---
@@ -737,7 +835,11 @@ class TapFlowViewModel(
             }
             result.onSuccess { savedId ->
                 _writerState.update { it.copy(editingRoutineId = savedId) }
-                _snackbarMessage.value = "Routine '${draft.routineName}' synced to cloud."
+                _snackbarMessage.value = if (isCloudSynced) {
+                    "Routine '${draft.routineName}' synced to cloud."
+                } else {
+                    "Routine '${draft.routineName}' saved on this device."
+                }
             }.onFailure { err ->
                 _snackbarMessage.value = err.localizedMessage ?: "Failed to save routine."
             }
@@ -764,7 +866,8 @@ class TapFlowViewModel(
     fun armWriteFromDraft() {
         val draft = _writerState.value
         if (!draft.validation.canWrite) {
-            _snackbarMessage.value = draft.validation.errorMessage ?: "Payload invalid or exceeds 504 bytes."
+            _snackbarMessage.value = draft.validation.errorMessage
+                ?: "Payload invalid or exceeds ${draft.targetTagProfile.capacityBytes} bytes (${draft.targetTagProfile.shortLabel})."
             return
         }
         if (draft.lockMode == TagLockMode.PERMANENT_READ_ONLY && !draft.permanentLockConfirmed) {
@@ -774,7 +877,7 @@ class TapFlowViewModel(
         if (draft.lockMode == TagLockMode.PASSWORD_PROTECT &&
             Ntag215PayloadCodec.validateNtag215Password(draft.newPassword) == null
         ) {
-            _snackbarMessage.value = "Enter an exact 4-character ASCII password for NTAG215 protection."
+            _snackbarMessage.value = "Enter an exact 4-character ASCII password for NTAG21x protection."
             return
         }
 
@@ -787,13 +890,14 @@ class TapFlowViewModel(
             lockMode = draft.lockMode,
             newPassword = draft.newPassword,
             unlockPassword = draft.unlockPassword,
-            label = draft.routineName.ifBlank { "NTAG215 Tag" },
+            label = draft.routineName.ifBlank { "${draft.targetTagProfile.shortLabel} Tag" },
             room = draft.room,
-            routineId = draft.editingRoutineId
+            routineId = draft.editingRoutineId,
+            targetMaxBytes = draft.targetTagProfile.capacityBytes
         )
         DebugLogStore.i(
             LogCategory.NFC,
-            "Armed NTAG215 Write Mode (${draft.validation.totalNdefBytes}/${Ntag215Constants.NTAG215_USABLE_NDEF_BYTES}B, mode=${draft.compatibilityMode}, lock=${draft.lockMode})"
+            "Armed NFC Write Mode (${draft.validation.totalNdefBytes}/${draft.targetTagProfile.capacityBytes}B, target=${draft.targetTagProfile.shortLabel}, mode=${draft.compatibilityMode}, lock=${draft.lockMode})"
         )
         _armedMode.value = NfcArmedMode.ArmedWrite(req)
     }
@@ -801,7 +905,8 @@ class TapFlowViewModel(
     fun armBatchCloneFromDraft() {
         val draft = _writerState.value
         if (!draft.validation.canWrite) {
-            _snackbarMessage.value = draft.validation.errorMessage ?: "Payload invalid or exceeds 504 bytes."
+            _snackbarMessage.value = draft.validation.errorMessage
+                ?: "Payload invalid or exceeds ${draft.targetTagProfile.capacityBytes} bytes."
             return
         }
         val isUniversalLink = draft.compatibilityMode == TagCompatibilityMode.UNIVERSAL_WEB_LINK
@@ -817,7 +922,8 @@ class TapFlowViewModel(
             unlockPassword = draft.unlockPassword,
             label = draft.routineName.ifBlank { "Cloned Tag" },
             room = draft.room,
-            routineId = draft.editingRoutineId
+            routineId = draft.editingRoutineId,
+            targetMaxBytes = draft.targetTagProfile.capacityBytes
         )
         DebugLogStore.i(LogCategory.NFC, "Armed Batch Clone Mode from Writer (${draft.validation.totalNdefBytes}B)")
         _armedMode.value = NfcArmedMode.ArmedBatchClone(request = req)
@@ -827,7 +933,8 @@ class TapFlowViewModel(
         val validation = Ntag215PayloadCodec.validateJsonPayload(
             rawJson = jsonText,
             includeAar = false,
-            aarPackageName = appPackageName
+            aarPackageName = appPackageName,
+            maxCapacityBytes = Ntag215Constants.MAX_SUPPORTED_NDEF_BYTES
         )
         if (!validation.canWrite) {
             _snackbarMessage.value = validation.errorMessage ?: "Cannot clone invalid or oversized JSON."
@@ -838,15 +945,16 @@ class TapFlowViewModel(
             includeAar = false,
             aarPackageName = appPackageName,
             lockMode = TagLockMode.NONE,
-            label = label.ifBlank { "Cloned NTAG215" },
-            room = "Cloned"
+            label = label.ifBlank { "Cloned NFC Tag" },
+            room = "Cloned",
+            targetMaxBytes = Ntag215Constants.MAX_SUPPORTED_NDEF_BYTES
         )
         DebugLogStore.i(LogCategory.NFC, "Armed Batch Clone Mode for '$label' (${validation.totalNdefBytes}B)")
         _armedMode.value = NfcArmedMode.ArmedBatchClone(request = req)
     }
 
     fun armInspectMode() {
-        DebugLogStore.i(LogCategory.NFC, "Armed NTAG215 Inspector Mode (135-page dump)")
+        DebugLogStore.i(LogCategory.NFC, "Armed Multi-Tag NFC Inspector Mode")
         _armedMode.value = NfcArmedMode.ArmedInspect
     }
 
@@ -1260,13 +1368,14 @@ class TapFlowViewModel(
         }
     }
 
-    // --- Gemini AI Routine Builder & Low-Latency Tools ---
+    // --- Multi-Provider AI Routine Builder & Low-Latency Tools ---
     fun generateRoutineWithGemini(prompt: String) {
         if (prompt.isBlank()) return
+        val providerName = _aiSettings.value.provider.displayName
         viewModelScope.launch {
-            _writerState.update { it.copy(aiBusy = true, aiErrorMessage = null, aiStatusMessage = "Gemini is designing your routine...") }
+            _writerState.update { it.copy(aiBusy = true, aiErrorMessage = null, aiStatusMessage = "$providerName is designing your routine...") }
             try {
-                val draft = geminiService.generateRoutineDraft(prompt)
+                val draft = aiService.generateRoutineDraft(prompt)
                 _writerState.update { current ->
                     val next = current.copy(
                         editingRoutineId = null,
@@ -1288,12 +1397,12 @@ class TapFlowViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                DebugLogStore.e(LogCategory.AI, "Gemini routine generation failed", throwable = e)
+                DebugLogStore.e(LogCategory.AI, "$providerName routine generation failed", throwable = e)
                 _writerState.update {
                     it.copy(
                         aiBusy = false,
                         aiStatusMessage = null,
-                        aiErrorMessage = e.localizedMessage ?: "AI generation failed. Check network or App Check."
+                        aiErrorMessage = e.localizedMessage ?: "AI generation failed. Check AI & Storage Settings."
                     )
                 }
             }
@@ -1303,10 +1412,11 @@ class TapFlowViewModel(
     fun optimizeCurrentJsonLowLatency() {
         val current = _writerState.value
         if (current.rawJsonText.isBlank()) return
+        val providerName = _aiSettings.value.provider.displayName
         viewModelScope.launch {
-            _writerState.update { it.copy(aiBusy = true, aiErrorMessage = null, aiStatusMessage = "Fast-optimizing JSON with Flash-Lite...") }
+            _writerState.update { it.copy(aiBusy = true, aiErrorMessage = null, aiStatusMessage = "Optimizing JSON with $providerName...") }
             try {
-                val result = geminiService.optimizeJsonLowLatency(
+                val result = aiService.optimizeJsonLowLatency(
                     rawJson = current.rawJsonText,
                     currentNdefBytes = current.validation.totalNdefBytes
                 )
@@ -1328,12 +1438,12 @@ class TapFlowViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                DebugLogStore.e(LogCategory.AI, "Low-latency JSON optimize failed", throwable = e)
+                DebugLogStore.e(LogCategory.AI, "JSON optimize failed", throwable = e)
                 _writerState.update {
                     it.copy(
                         aiBusy = false,
                         aiStatusMessage = null,
-                        aiErrorMessage = e.localizedMessage ?: "Fast optimization failed."
+                        aiErrorMessage = e.localizedMessage ?: "Optimization failed."
                     )
                 }
             }
@@ -1345,28 +1455,29 @@ class TapFlowViewModel(
             _isDiagnosing.value = true
             _diagnosisText.value = null
             try {
-                val (advice, ms) = geminiService.diagnoseErrorLowLatency(
+                val (advice, ms) = aiService.diagnoseErrorLowLatency(
                     "Code: ${failure.code.name} (${failure.code.title}). Detail: ${failure.technicalDetail}. TagUID: ${failure.tagUid ?: "unknown"}"
                 )
                 _diagnosisText.value = "$advice (${ms}ms)"
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                DebugLogStore.e(LogCategory.AI, "Low-latency error diagnosis failed", throwable = e)
-                _diagnosisText.value = "AI diagnosis unavailable: ${e.localizedMessage ?: "Network error"}"
+                DebugLogStore.e(LogCategory.AI, "Error diagnosis failed", throwable = e)
+                _diagnosisText.value = "AI diagnosis unavailable: ${e.localizedMessage ?: "Check AI settings"}"
             } finally {
                 _isDiagnosing.value = false
             }
         }
     }
 
-    // --- Gemini Multi-Turn Streaming Chatbot ---
+    // --- Multi-Provider Streaming Chatbot ---
     fun sendChatPrompt(prompt: String) {
         val clean = prompt.trim()
         if (clean.isEmpty() || _chatState.value.sending) return
 
         val userMsgId = nextChatId++
         val assistantMsgId = nextChatId++
+        val providerName = _aiSettings.value.provider.displayName
 
         _chatState.update { state ->
             state.copy(
@@ -1380,7 +1491,7 @@ class TapFlowViewModel(
 
         viewModelScope.launch {
             try {
-                val reply = geminiService.sendChatMessageStream(
+                val reply = aiService.sendChatMessageStream(
                     history = chatHistory.toList(),
                     userMessage = clean,
                     onPartialText = { partial ->
@@ -1396,8 +1507,8 @@ class TapFlowViewModel(
                 )
 
                 if (reply.isNotBlank()) {
-                    chatHistory.add(content("user") { text(clean) })
-                    chatHistory.add(content("model") { text(reply) })
+                    chatHistory.add(AiChatTurn(role = "user", text = clean))
+                    chatHistory.add(AiChatTurn(role = "assistant", text = reply))
                     val extractedJson = extractFirstJsonObjectFromMarkdown(reply)
                     _chatState.update { state ->
                         state.copy(
@@ -1414,14 +1525,14 @@ class TapFlowViewModel(
                         state.copy(
                             messages = state.messages.filterNot { it.id == assistantMsgId },
                             sending = false,
-                            error = "Gemini returned an empty reply."
+                            error = "$providerName returned an empty reply."
                         )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                DebugLogStore.e(LogCategory.AI, "Gemini chat turn failed", throwable = e)
+                DebugLogStore.e(LogCategory.AI, "$providerName chat turn failed", throwable = e)
                 _chatState.update { state ->
                     state.copy(
                         messages = state.messages.filterNot { it.id == assistantMsgId },

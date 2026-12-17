@@ -15,6 +15,9 @@ import java.nio.charset.StandardCharsets
  */
 object Ntag215PayloadCodec {
 
+    internal const val MAX_PARSEABLE_JSON_CHARS = 8192
+    internal const val MAX_ACTIONS_PER_ROUTINE = 12
+
     /**
      * Builds a compact, minified JSON string from structured routine actions.
      */
@@ -167,13 +170,13 @@ object Ntag215PayloadCodec {
         } else null
 
         val errorMessage = if (!withinCapacity) {
-            "Payload requires $totalRequiredBytes bytes (${totalRequiredBytes - maxCapacityBytes}B over the ${maxCapacityBytes}B NTAG215 limit)."
+            "Payload requires $totalRequiredBytes bytes (${totalRequiredBytes - maxCapacityBytes}B over the ${maxCapacityBytes}B target tag limit)."
         } else null
 
         val warningMessage = when {
             !withinCapacity -> null
             totalRequiredBytes >= (maxCapacityBytes * 0.85f).toInt() ->
-                "Near NTAG215 limit (${maxCapacityBytes - totalRequiredBytes}B remaining). Consider compact keys."
+                "Near tag capacity (${maxCapacityBytes - totalRequiredBytes}B remaining). Consider turning off AAR or shortening labels."
             else -> null
         }
 
@@ -278,7 +281,7 @@ object Ntag215PayloadCodec {
             maxAllowedBytes = maxCapacityBytes,
             errorCode = errorCode,
             errorMessage = if (!withinCapacity) {
-                "URL requires $totalRequiredBytes bytes (${totalRequiredBytes - maxCapacityBytes}B over NTAG215 limit)."
+                "URL requires $totalRequiredBytes bytes (${totalRequiredBytes - maxCapacityBytes}B over target tag capacity)."
             } else null,
             warningMessage = warning
         )
@@ -313,12 +316,18 @@ object Ntag215PayloadCodec {
     }
 
     /**
-     * Parses a raw JSON string from an NTAG215 tag into structured TapFlow routine actions,
+     * Parses a raw JSON string from an NFC tag into structured TapNC routine actions,
      * or wraps arbitrary custom JSON cleanly so it can be inspected and logged.
      */
     fun parseRoutineJson(rawJson: String): ParsedRoutinePayload? {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) return null
+        if (trimmed.length > MAX_PARSEABLE_JSON_CHARS) {
+            com.example.diagnostics.DebugLogStore.security(
+                "Rejected oversized NFC JSON payload (${trimmed.length} chars > $MAX_PARSEABLE_JSON_CHARS max)"
+            )
+            return null
+        }
         return try {
             if (!trimmed.startsWith("{")) {
                 return ParsedRoutinePayload(
@@ -395,18 +404,19 @@ object Ntag215PayloadCodec {
 
     private fun parseActionsArray(actionsArray: JSONArray): List<RoutineActionData> {
         val parsedActions = mutableListOf<RoutineActionData>()
-        for (i in 0 until actionsArray.length()) {
+        val limit = minOf(actionsArray.length(), MAX_ACTIONS_PER_ROUTINE)
+        for (i in 0 until limit) {
             val item = actionsArray.optJSONObject(i) ?: continue
             val rawType = item.optString("t").ifBlank { item.optString("type") }
             val actionType = ActionType.fromNameSafe(rawType)
             parsedActions.add(
                 RoutineActionData(
                     type = actionType.name,
-                    label = item.optString("l").ifBlank { item.optString("label").ifBlank { actionType.displayLabel } },
-                    target = item.optString("u").ifBlank { item.optString("target").ifBlank { item.optString("url") } },
-                    method = item.optString("m").ifBlank { item.optString("method").ifBlank { "POST" } },
-                    payload = item.optString("b").ifBlank { item.optString("payload").ifBlank { item.optString("body") } },
-                    authHeader = item.optString("h").ifBlank { item.optString("authHeader") },
+                    label = item.optString("l").ifBlank { item.optString("label").ifBlank { actionType.displayLabel } }.take(64),
+                    target = item.optString("u").ifBlank { item.optString("target").ifBlank { item.optString("url") } }.take(512),
+                    method = item.optString("m").ifBlank { item.optString("method").ifBlank { "POST" } }.take(12),
+                    payload = item.optString("b").ifBlank { item.optString("payload").ifBlank { item.optString("body") } }.take(1024),
+                    authHeader = item.optString("h").ifBlank { item.optString("authHeader") }.take(256),
                     valueInt = item.optLong("val", item.optLong("value", 0L))
                 )
             )
@@ -458,7 +468,7 @@ object Ntag215PayloadCodec {
                 val looksLikeWebhook = isTrustedWebhookUri(uriText)
                 val synthetic = JSONObject().apply {
                     put("v", 1)
-                    put("n", if (looksLikeWebhook) "Universal Light Tag" else "NFC Web Link Tag")
+                    put("n", if (looksLikeWebhook) "Universal NFC Tag" else "NFC Web Link Tag")
                     put("a", JSONArray().put(JSONObject().apply {
                         if (looksLikeWebhook) {
                             put("t", ActionType.WEBHOOK.shortCode)
@@ -498,7 +508,7 @@ object Ntag215PayloadCodec {
         }
         if ((scheme == "http" || scheme == "https") &&
             com.example.automation.RoutineExecutor.isPrivateLanHost(host) &&
-            (path.startsWith("/relay/") || path.startsWith("/api/webhook/"))
+            (path.startsWith("/relay/") || path.startsWith("/api/webhook/") || path == "/cm")
         ) {
             return true
         }

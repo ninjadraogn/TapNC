@@ -5,8 +5,17 @@ import com.example.data.TagLockState
 
 object Ntag215Constants {
     const val TAPFLOW_MIME_TYPE = "application/vnd.tapflow.routine+json"
+    const val NTAG213_USABLE_NDEF_BYTES = 144
     const val NTAG215_USABLE_NDEF_BYTES = 504
+    const val NTAG216_USABLE_NDEF_BYTES = 888
+    const val MIFARE_CLASSIC_1K_NDEF_BYTES = 716
+    const val TYPE4_DEFAULT_NDEF_BYTES = 2048
+    const val TYPE5_DEFAULT_NDEF_BYTES = 256
+    const val MAX_SUPPORTED_NDEF_BYTES = 8192
+
+    const val NTAG213_TOTAL_PAGES = 45
     const val NTAG215_TOTAL_PAGES = 135
+    const val NTAG216_TOTAL_PAGES = 231
     const val NTAG215_FIRST_USER_PAGE = 4
     const val NTAG215_LAST_USER_PAGE = 129
     const val NTAG215_PAGE_CFG0 = 0x83 // Page 131: MIRROR, RFUI, MIRROR_PAGE, AUTH0
@@ -16,9 +25,94 @@ object Ntag215Constants {
     const val NDEF_TLV_OVERHEAD_BYTES = 4 // Type (1) + Length (1 or 3) + Terminator TLV (1)
 }
 
+/**
+ * Hardware configuration page layout for NXP NTAG213, NTAG215, and NTAG216 chips.
+ * All three share the exact same PWD_AUTH (0x1B) and WRITE (0xA2) protocol at chip-specific pages.
+ */
+data class Ntag21xConfigPages(
+    val chipName: String,
+    val totalPages: Int,
+    val usableBytes: Int,
+    val dynamicLockPage: Int,
+    val cfg0Page: Int,
+    val cfg1Page: Int,
+    val pwdPage: Int,
+    val packPage: Int,
+    val maxProtectedPage: Int
+) {
+    companion object {
+        val NTAG213 = Ntag21xConfigPages(
+            chipName = "NTAG213",
+            totalPages = 45,
+            usableBytes = 144,
+            dynamicLockPage = 40,
+            cfg0Page = 0x29, // 41
+            cfg1Page = 0x2A, // 42
+            pwdPage = 0x2B,  // 43
+            packPage = 0x2C, // 44
+            maxProtectedPage = 0x28
+        )
+        val NTAG215 = Ntag21xConfigPages(
+            chipName = "NTAG215",
+            totalPages = 135,
+            usableBytes = 504,
+            dynamicLockPage = 130,
+            cfg0Page = 0x83, // 131
+            cfg1Page = 0x84, // 132
+            pwdPage = 0x85,  // 133
+            packPage = 0x86, // 134
+            maxProtectedPage = 0x81
+        )
+        val NTAG216 = Ntag21xConfigPages(
+            chipName = "NTAG216",
+            totalPages = 231,
+            usableBytes = 888,
+            dynamicLockPage = 226,
+            cfg0Page = 0xE3, // 227
+            cfg1Page = 0xE4, // 228
+            pwdPage = 0xE5,  // 229
+            packPage = 0xE6, // 230
+            maxProtectedPage = 0xE1
+        )
+
+        fun forStorageByte(storageByte: Int): Ntag21xConfigPages? = when (storageByte) {
+            0x0F -> NTAG213
+            0x11 -> NTAG215
+            0x13 -> NTAG216
+            else -> null
+        }
+
+        fun forTotalPages(totalPages: Int): Ntag21xConfigPages? = when (totalPages) {
+            45 -> NTAG213
+            135 -> NTAG215
+            231 -> NTAG216
+            else -> null
+        }
+    }
+}
+
+/**
+ * Target NFC tag profile selector in Studio so users can size payloads accurately for
+ * NTAG213, NTAG215, NTAG216, MIFARE Classic 1K, Type 4 (DESFire/NTAG 424), Type 5 (ISO 15693), or Auto.
+ */
+enum class NfcTagProfile(
+    val shortLabel: String,
+    val subtitle: String,
+    val capacityBytes: Int,
+    val supportsNtagPassword: Boolean
+) {
+    NTAG215("NTAG215 (504B)", "Standard stickers, cards & coins", 504, true),
+    NTAG213("NTAG213 (144B)", "Compact stickers & keyfobs (turn AAR off to save 46B)", 144, true),
+    NTAG216("NTAG216 (888B)", "High-capacity multi-device routines", 888, true),
+    MIFARE_CLASSIC_1K("MIFARE 1K (716B)", "Classic keycards & fobs", 716, false),
+    TYPE4_DESFIRE("Type 4 / DESFire (2KB)", "ISO-DEP, DESFire EV1–EV3 & NTAG 424", 2048, false),
+    TYPE5_ISO15693("Type 5 / ICODE (256B)", "ISO 15693, ICODE SLIX & ST25TV", 256, false),
+    AUTO("Any Tag (Auto)", "Adapts to the scanned tag's actual capacity (up to 8KB)", 8192, false)
+}
+
 enum class TagLockMode(val displayLabel: String) {
     NONE("Keep Writable"),
-    PASSWORD_PROTECT("Password Protect (Reversible)"),
+    PASSWORD_PROTECT("Password Protect (NTAG213/215/216)"),
     PERMANENT_READ_ONLY("Lock Read-Only (Permanent)")
 }
 
@@ -34,31 +128,31 @@ enum class Ntag215ErrorCode(val title: String, val recoveryHint: String) {
     ),
     JSON_INVALID(
         "Invalid JSON Syntax",
-        "Fix JSON formatting (matching braces, quotes, and commas) before writing to NTAG215."
+        "Fix JSON formatting (matching braces, quotes, and commas) before writing to the NFC tag."
     ),
     PAYLOAD_EXCEEDS_504_BYTES(
-        "Exceeds NTAG215 504-Byte Limit",
-        "Shorten labels/URLs, disable the AAR record, or tap 'AI Optimize' to compress under 504 bytes."
+        "Payload Exceeds Target Tag Capacity",
+        "Shorten labels/URLs, turn off the AAR record (saves ~46B), select a larger tag profile (NTAG216 / Type 4), or tap 'Compact JSON'."
     ),
     PAYLOAD_EXCEEDS_TAG_CAPACITY(
         "Payload Larger Than Detected Tag",
-        "The scanned tag reports less usable NDEF memory than required. Use a genuine NTAG215 (504B) tag."
+        "The scanned NFC tag has less usable NDEF memory than this routine needs. Turn off AAR, shorten actions, or use a higher-capacity tag (NTAG215 / NTAG216 / Type 4)."
     ),
     TAG_READ_ONLY(
         "Tag Is Permanently Locked",
-        "This tag's lock bits are fused read-only and cannot be modified. Use a fresh writable NTAG215 tag."
+        "This tag's lock bits are fused read-only and cannot be modified. You can still bind a UID Smart Rule to it in the Lab tab, or use a fresh writable tag."
     ),
     TAG_NOT_NDEF_COMPATIBLE(
-        "Unsupported Tag Format",
-        "Tag does not expose NDEF or NdefFormatable technology. Verify it is an ISO 14443-3A NTAG215 chip."
+        "Tag Is Not NDEF Writable",
+        "This chip does not expose writable NDEF memory. Inspect it in the Lab tab to bind a UID-only Smart Rule, or use an NTAG213/215/216, MIFARE, Type 4, or Type 5 NDEF tag."
     ),
     TAG_LOST(
         "Tag Moved Too Soon",
-        "Hold the NTAG215 tag steady against the back of your phone until verification completes."
+        "Hold the NFC tag steady against the back of your phone until verification completes."
     ),
     WRITE_VERIFICATION_FAILED(
         "Write Verification Mismatch",
-        "Data read back from the tag did not match the written JSON. Hold steady and retry."
+        "Data read back from the tag did not match the written payload. Hold steady and retry."
     ),
     LOCK_NOT_SUPPORTED(
         "Hardware Lock Unsupported",
@@ -66,27 +160,27 @@ enum class Ntag215ErrorCode(val title: String, val recoveryHint: String) {
     ),
     LOCK_FAILED(
         "Tag Locking Failed",
-        "Payload was written, but fusing read-only lock bits failed. Keep the tag steady and retry lock in Inspector."
+        "Payload was written, but fusing read-only lock bits failed. Keep the tag steady and retry lock in Lab."
     ),
     PASSWORD_INVALID(
         "Invalid 4-Byte Password",
-        "NTAG215 passwords must be exactly 4 ASCII characters (e.g., 4920 or HOME)."
+        "NTAG213/215/216 passwords must be exactly 4 ASCII characters (e.g., 4920 or HOME)."
     ),
     PASSWORD_AUTH_FAILED(
         "Tag Password Authentication Failed",
-        "The tag rejected the 4-byte NTAG215 password. Verify the unlock password and try again."
+        "The tag rejected the 4-byte NTAG password. Verify the unlock password and try again."
     ),
     PASSWORD_CONFIG_FAILED(
-        "Password Protection Failed",
-        "Payload was written, but writing NTAG215 PWD/AUTH0 config pages failed. Confirm chip is genuine NTAG215."
+        "Password Protection Unsupported / Failed",
+        "Payload was written, but hardware PWD/AUTH0 protection is only supported on NXP NTAG213, NTAG215, and NTAG216 chips."
     ),
     UNIVERSAL_URI_UNSUPPORTED(
         "Universal Web Link Requires an HTTPS/LAN URL",
-        "Phones without TapNC can only open standard web links (like an IFTTT Webhook or Shelly GET URL). Switch to 'Android (TapNC)' for direct Kasa/Tapo Wi-Fi control, or add an IFTTT Webhook step."
+        "Phones without TapNC can only open standard web links (Home Assistant Tag URL, Alexa Routine URL, IFTTT, Shelly, or Tasmota GET). Switch to 'Android (TapNC)' for direct device protocols."
     ),
     IO_ERROR(
         "NFC Communication Error",
-        "An NFC I/O error interrupted the transfer. Remove cases/metal interference and tap again."
+        "An NFC I/O error interrupted the transfer. Remove thick cases/metal interference and tap again."
     )
 }
 
@@ -155,9 +249,10 @@ data class Ntag215WriteRequest(
     val lockMode: TagLockMode = TagLockMode.NONE,
     val newPassword: String = "",
     val unlockPassword: String = "",
-    val label: String = "NTAG215 Tag",
+    val label: String = "NFC Tag",
     val room: String = "Living Room",
-    val routineId: String? = null
+    val routineId: String? = null,
+    val targetMaxBytes: Int = Ntag215Constants.NTAG215_USABLE_NDEF_BYTES
 )
 
 data class Ntag215Inspection(
@@ -176,7 +271,9 @@ data class Ntag215Inspection(
     val decodedJson: String?,
     val parsedPayload: ParsedRoutinePayload?,
     val techList: List<String>,
-    val memoryPages: List<Ntag215MemoryPage> = emptyList()
+    val memoryPages: List<Ntag215MemoryPage> = emptyList(),
+    val nfcForumType: String = "Type 2",
+    val supportsNtagPassword: Boolean = false
 )
 
 sealed interface Ntag215OperationResult {

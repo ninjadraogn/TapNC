@@ -58,16 +58,34 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.automation.AlexaTriggerMode
 import com.example.automation.BuiltPresetPair
+import com.example.automation.EspHomeDomain
+import com.example.automation.HomeAssistantEntity
+import com.example.automation.HomeAssistantMode
+import com.example.automation.HubitatDeviceItem
 import com.example.automation.KasaDiscoveredDevice
 import com.example.automation.KasaLanController
 import com.example.automation.LightActionVariant
+import com.example.automation.PhoneUtilityPreset
+import com.example.automation.RokuActionPreset
+import com.example.automation.RokuDeviceItem
+import com.example.automation.RokuEcpController
+import com.example.automation.RoutineExecutor
+import com.example.automation.SmartDeviceCategory
+import com.example.automation.SmartHomePlatformController
+import com.example.automation.SmartHomePlatformVault
 import com.example.automation.SmartLightPlatform
 import com.example.automation.SmartLightPresetBuilder
+import com.example.automation.SmartThingsItem
+import com.example.automation.SonosActionPreset
 import com.example.automation.StepExecutionResult
+import com.example.automation.SwitchBotCommandPreset
+import com.example.automation.SwitchBotDeviceItem
 import com.example.automation.TapoCredentialStore
 import com.example.automation.TapoDiscoveredDevice
 import com.example.automation.TapoLanController
+import com.example.automation.WakeOnLanController
 import com.example.data.RoutineActionData
 import com.example.ui.components.HelpInfoButton
 import com.example.ui.components.tapFlowInputColors
@@ -85,7 +103,9 @@ fun SmartLightPresetDialog(
     val scope = rememberCoroutineScope()
     val inputColors = tapFlowInputColors()
     val tapoStore = remember(context) { TapoCredentialStore(context) }
+    val platformVault = remember(context) { SmartHomePlatformVault(context) }
 
+    var selectedCategory by remember { mutableStateOf(SmartDeviceCategory.ALL) }
     var platform by remember { mutableStateOf(SmartLightPlatform.TPLINK_KASA) }
     var label by remember { mutableStateOf("Bedroom Light") }
     var variant by remember { mutableStateOf(LightActionVariant.TOGGLE) }
@@ -121,27 +141,166 @@ fun SmartLightPresetDialog(
     var lifxToken by remember { mutableStateOf("") }
     var lifxSelector by remember { mutableStateOf("all") }
 
-    // Home Assistant fields
-    var haUrl by remember { mutableStateOf("http://192.168.1.25:8123") }
+    // Home Assistant fields (4 modes + live discovery + Keystore token)
+    var haMode by remember { mutableStateOf(HomeAssistantMode.REST_ENTITY) }
+    var haUrl by remember {
+        mutableStateOf(platformVault.loadHomeAssistantUrlHint().ifBlank { "http://192.168.1.25:8123" })
+    }
+    var haTokenInput by remember { mutableStateOf("") }
+    var haHasSavedToken by remember { mutableStateOf(platformVault.hasHomeAssistantToken()) }
+    var haEntityId by remember { mutableStateOf("light.bedroom") }
+    var haTagId by remember { mutableStateOf("bedroom_nfc_tag") }
     var haWebhookId by remember { mutableStateOf("laundry_light_off") }
     var haWebhookId2 by remember { mutableStateOf("laundry_light_on") }
+    var haLoadingEntities by remember { mutableStateOf(false) }
+    var haDiscoveryError by remember { mutableStateOf<String?>(null) }
+    var haDiscoveredEntities by remember { mutableStateOf<List<HomeAssistantEntity>>(emptyList()) }
 
-    // Hue / Shelly / WLED fields
+    // Amazon Alexa fields (Voice Monkey v2 / URL Trigger / Open App)
+    var alexaMode by remember { mutableStateOf(AlexaTriggerMode.VOICE_MONKEY) }
+    var vmTokenInput by remember { mutableStateOf("") }
+    var vmHasSavedToken by remember { mutableStateOf(platformVault.hasVoiceMonkeyToken()) }
+    var vmDeviceId by remember { mutableStateOf("bedroom-routine") }
+    var vmDeviceId2 by remember { mutableStateOf("") }
+    var vmAnnouncement by remember { mutableStateOf("") }
+    var alexaTriggerUrl by remember { mutableStateOf("") }
+    var alexaTriggerUrl2 by remember { mutableStateOf("") }
+
+    // Samsung SmartThings fields
+    var stTokenInput by remember { mutableStateOf("") }
+    var stHasSavedToken by remember { mutableStateOf(platformVault.hasSmartThingsToken()) }
+    var stItemId by remember { mutableStateOf("") }
+    var stIsScene by remember { mutableStateOf(false) }
+    var stLoading by remember { mutableStateOf(false) }
+    var stDiscoveryError by remember { mutableStateOf<String?>(null) }
+    var stDiscoveredItems by remember { mutableStateOf<List<SmartThingsItem>>(emptyList()) }
+
+    // Hubitat Elevation fields (Local Maker API)
+    var hubitatIp by remember { mutableStateOf(platformVault.loadHubitatIpHint().ifBlank { "192.168.1.40" }) }
+    var hubitatAppId by remember { mutableStateOf(platformVault.loadHubitatAppIdHint()) }
+    var hubitatTokenInput by remember { mutableStateOf("") }
+    var hubitatHasSavedToken by remember { mutableStateOf(platformVault.hasHubitatToken()) }
+    var hubitatDeviceId by remember { mutableStateOf("") }
+    var hubitatLoading by remember { mutableStateOf(false) }
+    var hubitatDiscoveryError by remember { mutableStateOf<String?>(null) }
+    var hubitatDiscoveredDevices by remember { mutableStateOf<List<HubitatDeviceItem>>(emptyList()) }
+
+    // openHAB local LAN fields
+    var openHabHost by remember { mutableStateOf("192.168.1.30:8080") }
+    var openHabItem by remember { mutableStateOf("Bedroom_Light") }
+
+    // Hue / Shelly / WLED / Tasmota fields
     var deviceIp by remember { mutableStateOf("192.168.1.50") }
     var hueUser by remember { mutableStateOf("") }
     var hueLightId by remember { mutableStateOf("1") }
     var shellyChannel by remember { mutableStateOf("0") }
+    var tasmotaChannel by remember { mutableStateOf("1") }
+
+    // Home Assistant Climate extras
+    var haClimateMode by remember { mutableStateOf("cool") }
+    var haClimateTemp by remember { mutableStateOf("70") }
+
+    // Roku TV / Stick (ECP local Wi-Fi + SSDP scan)
+    var rokuIp by remember { mutableStateOf("") }
+    var rokuPreset by remember { mutableStateOf(RokuActionPreset.POWER) }
+    var scanningRoku by remember { mutableStateOf(false) }
+    var rokuScanDone by remember { mutableStateOf(false) }
+    var discoveredRoku by remember { mutableStateOf<List<RokuDeviceItem>>(emptyList()) }
+
+    // Sonos Speaker (UPnP SOAP local Wi-Fi)
+    var sonosIp by remember { mutableStateOf("") }
+    var sonosPreset by remember { mutableStateOf(SonosActionPreset.PLAY) }
+    var sonosVolume by remember { mutableStateOf(35) }
+
+    // SwitchBot Open API v1.1 (Keystore encrypted Token & Secret)
+    var sbTokenInput by remember { mutableStateOf("") }
+    var sbSecretInput by remember { mutableStateOf("") }
+    var sbHasSavedCreds by remember { mutableStateOf(platformVault.hasSwitchBotCreds()) }
+    var sbDeviceId by remember { mutableStateOf("") }
+    var sbCommand by remember { mutableStateOf(SwitchBotCommandPreset.CURTAIN_OPEN) }
+    var sbLoading by remember { mutableStateOf(false) }
+    var sbDiscoveryError by remember { mutableStateOf<String?>(null) }
+    var sbDiscoveredDevices by remember { mutableStateOf<List<SwitchBotDeviceItem>>(emptyList()) }
+
+    // Wake-on-LAN (PC / Mac / NAS)
+    var wolMacAddress by remember { mutableStateOf("") }
+
+    // ESPHome local REST
+    var espHomeHost by remember { mutableStateOf("192.168.1.85") }
+    var espHomeDomain by remember { mutableStateOf(EspHomeDomain.COVER) }
+    var espHomeEntity by remember { mutableStateOf("garage_door") }
+
+    // Phone & Daily Utility 1-tap offline presets
+    var phoneUtilityPreset by remember { mutableStateOf(PhoneUtilityPreset.LAUNDRY_TIMER) }
 
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<StepExecutionResult?>(null) }
+
+    fun persistCurrentPlatformCredentials() {
+        when (platform) {
+            SmartLightPlatform.TPLINK_TAPO -> {
+                tapoStore.saveCredentials(tapoEmail, tapoPassword)
+                tapoCredsSaved = true
+            }
+            SmartLightPlatform.HOME_ASSISTANT -> {
+                if (haMode == HomeAssistantMode.REST_ENTITY || haMode == HomeAssistantMode.TAG_EVENT) {
+                    platformVault.saveHomeAssistant(haUrl, haTokenInput)
+                    if (haTokenInput.isNotBlank()) {
+                        haHasSavedToken = true
+                        haTokenInput = ""
+                    }
+                }
+            }
+            SmartLightPlatform.AMAZON_ALEXA -> {
+                if (alexaMode == AlexaTriggerMode.VOICE_MONKEY && vmTokenInput.isNotBlank()) {
+                    platformVault.saveVoiceMonkeyToken(vmTokenInput)
+                    vmHasSavedToken = true
+                    vmTokenInput = ""
+                }
+            }
+            SmartLightPlatform.SMARTTHINGS -> {
+                if (stTokenInput.isNotBlank()) {
+                    platformVault.saveSmartThingsToken(stTokenInput)
+                    stHasSavedToken = true
+                    stTokenInput = ""
+                }
+            }
+            SmartLightPlatform.HUBITAT -> {
+                platformVault.saveHubitat(hubitatIp, hubitatAppId, hubitatTokenInput)
+                if (hubitatTokenInput.isNotBlank()) {
+                    hubitatHasSavedToken = true
+                    hubitatTokenInput = ""
+                }
+            }
+            SmartLightPlatform.SWITCHBOT -> {
+                if (sbTokenInput.isNotBlank() && sbSecretInput.isNotBlank()) {
+                    platformVault.saveSwitchBot(sbTokenInput, sbSecretInput)
+                    sbHasSavedCreds = true
+                    sbTokenInput = ""
+                    sbSecretInput = ""
+                }
+            }
+            else -> Unit
+        }
+    }
 
     val previewPair = remember(
         platform, label, variant, enableTogglePair,
         kasaIp, tapoIp, aqaraUseHomeAssistant,
         iftttEvent, iftttEvent2, iftttKey,
         lifxToken, lifxSelector,
-        haUrl, haWebhookId, haWebhookId2,
-        deviceIp, hueUser, hueLightId, shellyChannel
+        haMode, haUrl, haEntityId, haTagId, haWebhookId, haWebhookId2, haClimateMode, haClimateTemp,
+        alexaMode, vmDeviceId, vmDeviceId2, vmAnnouncement, alexaTriggerUrl, alexaTriggerUrl2,
+        stItemId, stIsScene,
+        hubitatDeviceId,
+        openHabHost, openHabItem,
+        deviceIp, hueUser, hueLightId, shellyChannel, tasmotaChannel,
+        rokuIp, rokuPreset,
+        sonosIp, sonosPreset, sonosVolume,
+        sbDeviceId, sbCommand,
+        wolMacAddress,
+        espHomeHost, espHomeDomain, espHomeEntity,
+        phoneUtilityPreset
     ) {
         when (platform) {
             SmartLightPlatform.TPLINK_KASA -> SmartLightPresetBuilder.buildKasa(
@@ -153,6 +312,71 @@ fun SmartLightPresetDialog(
             SmartLightPlatform.TPLINK_TAPO -> SmartLightPresetBuilder.buildTapo(
                 label = label,
                 deviceIp = tapoIp,
+                variant = variant,
+                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
+            )
+            SmartLightPlatform.HOME_ASSISTANT -> when (haMode) {
+                HomeAssistantMode.REST_ENTITY -> if (haEntityId.trim().lowercase().startsWith("climate.")) {
+                    SmartLightPresetBuilder.buildHomeAssistantClimate(
+                        label = label,
+                        entityId = haEntityId,
+                        hvacMode = haClimateMode,
+                        temperature = haClimateTemp
+                    )
+                } else {
+                    SmartLightPresetBuilder.buildHomeAssistantService(
+                        label = label,
+                        entityId = haEntityId,
+                        variant = variant,
+                        includeOppositePair = enableTogglePair
+                    )
+                }
+                HomeAssistantMode.TAG_EVENT -> SmartLightPresetBuilder.buildHomeAssistantTagEvent(
+                    label = label,
+                    tagId = haTagId
+                )
+                HomeAssistantMode.WEBHOOK -> SmartLightPresetBuilder.buildHomeAssistant(
+                    label = label,
+                    baseUrl = haUrl,
+                    webhookId = haWebhookId,
+                    secondaryWebhookId = if (enableTogglePair) haWebhookId2 else ""
+                )
+                HomeAssistantMode.COMPANION_URL -> SmartLightPresetBuilder.buildHomeAssistantCompanionUrl(
+                    label = label,
+                    tagId = haTagId
+                )
+            }
+            SmartLightPlatform.AMAZON_ALEXA -> when (alexaMode) {
+                AlexaTriggerMode.VOICE_MONKEY -> SmartLightPresetBuilder.buildAlexaVoiceMonkey(
+                    label = label,
+                    deviceId = vmDeviceId,
+                    secondaryDeviceId = if (enableTogglePair) vmDeviceId2 else "",
+                    announcement = vmAnnouncement
+                )
+                AlexaTriggerMode.URL_TRIGGER -> SmartLightPresetBuilder.buildAlexaUrlTrigger(
+                    label = label,
+                    triggerUrl = alexaTriggerUrl,
+                    secondaryTriggerUrl = if (enableTogglePair) alexaTriggerUrl2 else ""
+                )
+                AlexaTriggerMode.OPEN_APP -> SmartLightPresetBuilder.buildAlexaOpenApp(label = label)
+            }
+            SmartLightPlatform.SMARTTHINGS -> SmartLightPresetBuilder.buildSmartThings(
+                label = label,
+                itemId = stItemId,
+                isScene = stIsScene,
+                variant = variant,
+                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
+            )
+            SmartLightPlatform.HUBITAT -> SmartLightPresetBuilder.buildHubitat(
+                label = label,
+                deviceId = hubitatDeviceId,
+                variant = variant,
+                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
+            )
+            SmartLightPlatform.OPENHAB -> SmartLightPresetBuilder.buildOpenHab(
+                label = label,
+                hostAndPort = openHabHost,
+                itemName = openHabItem,
                 variant = variant,
                 includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
             )
@@ -184,12 +408,6 @@ fun SmartLightPresetDialog(
                 variant = variant,
                 includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
             )
-            SmartLightPlatform.HOME_ASSISTANT -> SmartLightPresetBuilder.buildHomeAssistant(
-                label = label,
-                baseUrl = haUrl,
-                webhookId = haWebhookId,
-                secondaryWebhookId = if (enableTogglePair) haWebhookId2 else ""
-            )
             SmartLightPlatform.PHILIPS_HUE -> SmartLightPresetBuilder.buildPhilipsHue(
                 label = label,
                 bridgeIp = deviceIp,
@@ -211,21 +429,120 @@ fun SmartLightPresetDialog(
                 variant = variant,
                 includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
             )
+            SmartLightPlatform.ROKU_TV -> SmartLightPresetBuilder.buildRoku(
+                label = label,
+                deviceIp = rokuIp,
+                preset = rokuPreset
+            )
+            SmartLightPlatform.SONOS -> SmartLightPresetBuilder.buildSonos(
+                label = label,
+                speakerIp = sonosIp,
+                preset = sonosPreset,
+                volumePercent = sonosVolume,
+                includeOppositePair = enableTogglePair
+            )
+            SmartLightPlatform.SWITCHBOT -> SmartLightPresetBuilder.buildSwitchBot(
+                label = label,
+                deviceId = sbDeviceId,
+                commandPreset = sbCommand,
+                includeOppositePair = enableTogglePair
+            )
+            SmartLightPlatform.WAKE_ON_LAN -> SmartLightPresetBuilder.buildWakeOnLan(
+                label = label,
+                macAddress = wolMacAddress
+            )
+            SmartLightPlatform.TASMOTA -> SmartLightPresetBuilder.buildTasmota(
+                label = label,
+                deviceIp = deviceIp,
+                powerChannel = tasmotaChannel,
+                variant = variant,
+                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
+            )
+            SmartLightPlatform.ESPHOME -> SmartLightPresetBuilder.buildEspHome(
+                label = label,
+                host = espHomeHost,
+                domain = espHomeDomain,
+                entityId = espHomeEntity,
+                variant = variant,
+                includeOppositePair = enableTogglePair
+            )
+            SmartLightPlatform.PHONE_UTILITY -> SmartLightPresetBuilder.buildPhoneUtility(
+                preset = phoneUtilityPreset
+            )
         }
     }
 
     val validationError: String? = remember(
         platform, kasaIp, tapoIp, tapoEmail, tapoPassword, aqaraUseHomeAssistant,
-        iftttKey, lifxToken, hueUser, haUrl, deviceIp
+        iftttKey, lifxToken, hueUser, deviceIp,
+        haMode, haUrl, haTokenInput, haHasSavedToken, haEntityId, haTagId, haWebhookId,
+        alexaMode, vmTokenInput, vmHasSavedToken, vmDeviceId, alexaTriggerUrl,
+        stTokenInput, stHasSavedToken, stItemId,
+        hubitatIp, hubitatAppId, hubitatTokenInput, hubitatHasSavedToken, hubitatDeviceId,
+        openHabHost, openHabItem,
+        rokuIp, sonosIp, sbTokenInput, sbSecretInput, sbHasSavedCreds, sbDeviceId,
+        wolMacAddress, espHomeHost, espHomeEntity
     ) {
         when (platform) {
             SmartLightPlatform.TPLINK_KASA -> if (kasaIp.trim().length < 7) {
-                "Tap 'Scan Wi-Fi for Kasa Lights' above or enter your KL125 bulb's local IP address."
+                "Tap 'Scan Wi-Fi for Kasa Lights' above or enter your Kasa bulb's local IP address."
             } else null
             SmartLightPlatform.TPLINK_TAPO -> when {
-                tapoIp.trim().length < 7 -> "Tap 'Scan Wi-Fi for Tapo Lights' above or enter your L535 bulb's local IP."
+                tapoIp.trim().length < 7 -> "Tap 'Scan Wi-Fi for Tapo Lights' above or enter your Tapo bulb's local IP."
                 tapoEmail.trim().isEmpty() -> "Enter your TP-Link account email (encrypted on this phone only)."
                 tapoPassword.isEmpty() -> "Enter your TP-Link account password (encrypted on this phone only)."
+                else -> null
+            }
+            SmartLightPlatform.HOME_ASSISTANT -> when (haMode) {
+                HomeAssistantMode.REST_ENTITY -> when {
+                    haUrl.trim().isEmpty() -> "Enter your Home Assistant local IP (e.g. http://192.168.1.25:8123) or Nabu Casa HTTPS URL."
+                    !haHasSavedToken && haTokenInput.trim().length < 10 -> "Paste a Home Assistant Long-Lived Access Token (saved encrypted on this phone only)."
+                    !haEntityId.trim().contains('.') -> "Pick an entity via 'Load Live HA Entities' or enter a valid entity_id (e.g. light.bedroom)."
+                    else -> null
+                }
+                HomeAssistantMode.TAG_EVENT -> when {
+                    haUrl.trim().isEmpty() -> "Enter your Home Assistant local IP or Nabu Casa HTTPS URL."
+                    !haHasSavedToken && haTokenInput.trim().length < 10 -> "Paste a Home Assistant Long-Lived Access Token (saved encrypted on this phone only)."
+                    haTagId.trim().isEmpty() -> "Enter a Home Assistant Tag ID (e.g. bedroom_nfc_tag)."
+                    else -> null
+                }
+                HomeAssistantMode.WEBHOOK -> when {
+                    haUrl.trim().isEmpty() -> "Enter your Home Assistant IP (e.g. http://192.168.1.25:8123) or Nabu Casa URL."
+                    haWebhookId.trim().isEmpty() -> "Enter your Home Assistant Webhook ID."
+                    else -> null
+                }
+                HomeAssistantMode.COMPANION_URL -> if (haTagId.trim().isEmpty()) {
+                    "Enter a Home Assistant Tag ID (e.g. bedroom_nfc_tag)."
+                } else null
+            }
+            SmartLightPlatform.AMAZON_ALEXA -> when (alexaMode) {
+                AlexaTriggerMode.VOICE_MONKEY -> when {
+                    !vmHasSavedToken && vmTokenInput.trim().length < 8 -> "Paste your Voice Monkey API Token (saved encrypted on this phone, never on NFC tags)."
+                    vmDeviceId.trim().isEmpty() -> "Enter your Voice Monkey virtual device ID (e.g. bedroom-routine)."
+                    else -> null
+                }
+                AlexaTriggerMode.URL_TRIGGER -> {
+                    val url = alexaTriggerUrl.trim()
+                    if (url.isEmpty()) "Paste your Alexa Routine Trigger HTTPS URL."
+                    else RoutineExecutor.validateWebhookUrl(url)
+                }
+                AlexaTriggerMode.OPEN_APP -> null
+            }
+            SmartLightPlatform.SMARTTHINGS -> when {
+                !stHasSavedToken && stTokenInput.trim().length < 10 -> "Paste your SmartThings Personal Access Token from account.smartthings.com/tokens."
+                stItemId.trim().length < 6 -> "Tap 'Load Devices & Scenes' above or paste a SmartThings Device/Scene ID."
+                else -> null
+            }
+            SmartLightPlatform.HUBITAT -> when {
+                !TapoLanController.isPrivateIpv4(hubitatIp.trim()) -> "Enter your Hubitat hub's private local Wi-Fi IPv4 address (e.g. 192.168.1.40)."
+                hubitatAppId.trim().isEmpty() -> "Enter your Hubitat Maker API App ID number."
+                !hubitatHasSavedToken && hubitatTokenInput.trim().length < 8 -> "Paste your Hubitat Maker API Access Token (saved encrypted on this phone)."
+                hubitatDeviceId.trim().isEmpty() -> "Tap 'Load Hubitat Devices' above or enter a numeric Device ID."
+                else -> null
+            }
+            SmartLightPlatform.OPENHAB -> when {
+                openHabHost.trim().isEmpty() -> "Enter your openHAB local IP and port (e.g. 192.168.1.30:8080)."
+                openHabItem.trim().isEmpty() -> "Enter the exact openHAB Item name (e.g. Bedroom_Light)."
                 else -> null
             }
             SmartLightPlatform.AQARA -> if (aqaraUseHomeAssistant) {
@@ -244,13 +561,37 @@ fun SmartLightPresetDialog(
                 hueUser.trim().length < 6 -> "Enter your Philips Hue Bridge API username."
                 else -> null
             }
-            SmartLightPlatform.HOME_ASSISTANT -> if (haUrl.trim().isEmpty()) {
-                "Enter your Home Assistant IP (e.g. http://192.168.1.25:8123) or Nabu Casa URL."
-            } else null
-            SmartLightPlatform.SHELLY, SmartLightPlatform.WLED -> if (deviceIp.trim().isEmpty()) {
+            SmartLightPlatform.SHELLY, SmartLightPlatform.WLED, SmartLightPlatform.TASMOTA -> if (deviceIp.trim().isEmpty()) {
                 "Enter your device's numeric local Wi-Fi IP address."
             } else null
+            SmartLightPlatform.ROKU_TV -> if (!TapoLanController.isPrivateIpv4(rokuIp.trim())) {
+                "Tap 'Scan Wi-Fi for Roku TVs' above or enter your Roku's private local IP (e.g. 192.168.1.80)."
+            } else null
+            SmartLightPlatform.SONOS -> if (!TapoLanController.isPrivateIpv4(sonosIp.trim())) {
+                "Enter your Sonos speaker's private local Wi-Fi IP (e.g. 192.168.1.90)."
+            } else null
+            SmartLightPlatform.SWITCHBOT -> when {
+                !sbHasSavedCreds && (sbTokenInput.trim().length < 16 || sbSecretInput.trim().length < 16) ->
+                    "Paste your SwitchBot Developer Token & Secret Key (saved encrypted on this phone only)."
+                sbDeviceId.trim().length < 6 ->
+                    "Tap 'Load SwitchBot Devices' above or paste a SwitchBot Device ID."
+                else -> null
+            }
+            SmartLightPlatform.WAKE_ON_LAN -> if (!WakeOnLanController.isValidMacAddress(wolMacAddress)) {
+                "Enter a valid 12-hex MAC address (e.g. AA:BB:CC:DD:EE:FF)."
+            } else null
+            SmartLightPlatform.ESPHOME -> when {
+                espHomeHost.trim().isEmpty() -> "Enter your ESPHome device's local IP or .local hostname."
+                espHomeEntity.trim().isEmpty() -> "Enter your ESPHome entity ID (e.g. ${espHomeDomain.exampleEntity})."
+                else -> null
+            }
+            SmartLightPlatform.PHONE_UTILITY -> null
         }
+    }
+
+    val visiblePlatforms = remember(selectedCategory) {
+        if (selectedCategory == SmartDeviceCategory.ALL) SmartLightPlatform.entries
+        else SmartLightPlatform.entries.filter { selectedCategory in it.categories }
     }
 
     AlertDialog(
@@ -269,10 +610,10 @@ fun SmartLightPresetDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Smart Light Wizard")
+                Text("Device & Scene Presets")
                 HelpInfoButton(
-                    title = "Smart Light Wizard",
-                    body = "Pick the brand of your smart bulb:\n\n• TP-Link Kasa (KL125): Instant direct Wi-Fi toggle—no login or cloud needed.\n• TP-Link Tapo (L535): Direct local Wi-Fi toggle using your TP-Link login (stored encrypted on this phone, never on the NFC tag).\n• Aqara (LED Bulb T2 / Hub E1): Uses IFTTT (Aqara Home) or Home Assistant because Aqara Hub E1 does not expose an open LAN API.\n\nAlways tap 'Test Light Action Now' to watch your light toggle before writing the NFC tag!",
+                    title = "Device & Scene Presets",
+                    body = "Filter by device category (Lights & Plugs, TV & Audio, Climate & Fans, Locks & Garage, Blinds & Vacuums, PC & Phone, Hubs & Voice):\n\n• TV & Audio: Roku TV/Stick (auto Wi-Fi scan) & Sonos Speakers (100% local LAN).\n• Blinds, Locks & Bots: SwitchBot API v1.1 (Curtains, Blind Tilt, Fingerbots, Locks, Vacuums, IR AC/TV).\n• Relays & DIY: Tasmota, ESPHome, Shelly (garage doors, fans, coffee makers, plugs).\n• PC & Daily: Wake-on-LAN (fits on 144B NTAG213!) + offline Phone Utility presets (Laundry Timer, Bedside DND, Desk Focus, Car Mode).\n• Hubs & Lighting: Home Assistant (climate, cover, lock, vacuum, media, light), Alexa, SmartThings, Hubitat, openHAB, Kasa, Tapo, Hue, LIFX, WLED, Aqara, IFTTT.",
                     testTag = "help_smart_light_wizard"
                 )
             }
@@ -284,24 +625,62 @@ fun SmartLightPresetDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                // Device Category Filter Chips
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    SmartLightPlatform.entries.forEach { item ->
+                    SmartDeviceCategory.entries.forEach { cat ->
+                        FilterChip(
+                            selected = selectedCategory == cat,
+                            onClick = {
+                                selectedCategory = cat
+                                val matching = if (cat == SmartDeviceCategory.ALL) {
+                                    SmartLightPlatform.entries
+                                } else {
+                                    SmartLightPlatform.entries.filter { cat in it.categories }
+                                }
+                                if (platform !in matching && matching.isNotEmpty()) {
+                                    platform = matching.first()
+                                    testResult = null
+                                }
+                            },
+                            label = { Text(cat.label, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.testTag("preset_category_${cat.name.lowercase()}")
+                        )
+                    }
+                }
+
+                // Platform Chips (filtered by category)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    visiblePlatforms.forEach { item ->
                         FilterChip(
                             selected = platform == item,
                             onClick = {
                                 platform = item
                                 testResult = null
-                                if (item == SmartLightPlatform.TPLINK_TAPO && label == "Bedroom Light") {
-                                    label = "Bedroom Light Two"
-                                } else if (item == SmartLightPlatform.AQARA && (label == "Bedroom Light" || label == "Bedroom Light Two")) {
-                                    label = "Laundry Light"
-                                    iftttEvent = "laundry_light_off"
-                                    iftttEvent2 = "laundry_light_on"
+                                when (item) {
+                                    SmartLightPlatform.TPLINK_TAPO -> if (label == "Bedroom Light") label = "Bedroom Light Two"
+                                    SmartLightPlatform.ROKU_TV -> label = "Living Room TV"
+                                    SmartLightPlatform.SONOS -> label = "Living Room Sonos"
+                                    SmartLightPlatform.SWITCHBOT -> label = "Living Room Curtain"
+                                    SmartLightPlatform.WAKE_ON_LAN -> label = "Wake Desktop PC"
+                                    SmartLightPlatform.TASMOTA -> label = "Coffee Maker"
+                                    SmartLightPlatform.ESPHOME -> label = "Garage Door"
+                                    SmartLightPlatform.PHONE_UTILITY -> label = phoneUtilityPreset.title
+                                    SmartLightPlatform.AQARA -> if (label == "Bedroom Light" || label == "Bedroom Light Two") {
+                                        label = "Laundry Light"
+                                        iftttEvent = "laundry_light_off"
+                                        iftttEvent2 = "laundry_light_on"
+                                    }
+                                    else -> Unit
                                 }
                             },
                             label = { Text(item.displayName, style = MaterialTheme.typography.labelSmall) },
@@ -826,36 +1205,201 @@ fun SmartLightPresetDialog(
                     }
 
                     SmartLightPlatform.HOME_ASSISTANT -> {
-                        OutlinedTextField(
-                            value = haUrl,
-                            onValueChange = { haUrl = it; testResult = null },
-                            label = { Text("Home Assistant IP or HTTPS URL") },
-                            placeholder = { Text("http://192.168.1.25:8123") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = inputColors,
-                            modifier = Modifier.fillMaxWidth()
+                        HomeAssistantConfigSection(
+                            mode = haMode,
+                            onModeChange = { haMode = it; testResult = null; haDiscoveryError = null },
+                            baseUrl = haUrl,
+                            onBaseUrlChange = { haUrl = it; testResult = null },
+                            tokenInput = haTokenInput,
+                            onTokenInputChange = { haTokenInput = it; testResult = null },
+                            hasSavedToken = haHasSavedToken,
+                            onClearSavedToken = {
+                                platformVault.clearHomeAssistantToken()
+                                haHasSavedToken = false
+                            },
+                            entityId = haEntityId,
+                            onEntityIdChange = { haEntityId = it; testResult = null },
+                            tagId = haTagId,
+                            onTagIdChange = { haTagId = it; testResult = null },
+                            webhookId = haWebhookId,
+                            onWebhookIdChange = { haWebhookId = it; testResult = null },
+                            webhookId2 = haWebhookId2,
+                            onWebhookId2Change = { haWebhookId2 = it; testResult = null },
+                            enableTogglePair = enableTogglePair,
+                            variant = variant,
+                            onVariantChange = { variant = it; testResult = null },
+                            climateMode = haClimateMode,
+                            onClimateModeChange = { haClimateMode = it; testResult = null },
+                            climateTemperature = haClimateTemp,
+                            onClimateTemperatureChange = { haClimateTemp = it; testResult = null },
+                            loadingEntities = haLoadingEntities,
+                            discoveryError = haDiscoveryError,
+                            discoveredEntities = haDiscoveredEntities,
+                            onDiscoverEntities = {
+                                val effectiveToken = haTokenInput.trim().ifBlank {
+                                    platformVault.loadHomeAssistant()?.accessToken.orEmpty()
+                                }
+                                if (haTokenInput.isNotBlank()) {
+                                    platformVault.saveHomeAssistant(haUrl, haTokenInput)
+                                    haHasSavedToken = true
+                                    haTokenInput = ""
+                                } else {
+                                    platformVault.saveHomeAssistant(haUrl, null)
+                                }
+                                haLoadingEntities = true
+                                haDiscoveryError = null
+                                scope.launch {
+                                    val result = SmartHomePlatformController.discoverHomeAssistantEntities(haUrl, effectiveToken)
+                                    haLoadingEntities = false
+                                    result.onSuccess { list ->
+                                        haDiscoveredEntities = list
+                                        if (list.isEmpty()) haDiscoveryError = "Connected, but no controllable entities were found."
+                                    }.onFailure { err ->
+                                        haDiscoveryError = err.localizedMessage ?: "Could not reach Home Assistant."
+                                    }
+                                }
+                            },
+                            onSelectEntity = { ent ->
+                                haEntityId = ent.entityId
+                                label = ent.friendlyName.take(28)
+                                testResult = null
+                            }
                         )
-                        OutlinedTextField(
-                            value = haWebhookId,
-                            onValueChange = { haWebhookId = it; testResult = null },
-                            label = { Text("State A Webhook ID") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = inputColors,
-                            modifier = Modifier.fillMaxWidth()
+                    }
+
+                    SmartLightPlatform.AMAZON_ALEXA -> {
+                        AmazonAlexaConfigSection(
+                            mode = alexaMode,
+                            onModeChange = { alexaMode = it; testResult = null },
+                            vmTokenInput = vmTokenInput,
+                            onVmTokenInputChange = { vmTokenInput = it; testResult = null },
+                            hasSavedVmToken = vmHasSavedToken,
+                            onClearSavedVmToken = {
+                                platformVault.clearVoiceMonkeyToken()
+                                vmHasSavedToken = false
+                            },
+                            vmDeviceId = vmDeviceId,
+                            onVmDeviceIdChange = { vmDeviceId = it; testResult = null },
+                            vmDeviceId2 = vmDeviceId2,
+                            onVmDeviceId2Change = { vmDeviceId2 = it; testResult = null },
+                            vmAnnouncement = vmAnnouncement,
+                            onVmAnnouncementChange = { vmAnnouncement = it; testResult = null },
+                            triggerUrl = alexaTriggerUrl,
+                            onTriggerUrlChange = { alexaTriggerUrl = it; testResult = null },
+                            triggerUrl2 = alexaTriggerUrl2,
+                            onTriggerUrl2Change = { alexaTriggerUrl2 = it; testResult = null },
+                            enableTogglePair = enableTogglePair
                         )
-                        if (enableTogglePair) {
-                            OutlinedTextField(
-                                value = haWebhookId2,
-                                onValueChange = { haWebhookId2 = it; testResult = null },
-                                label = { Text("State B Webhook ID") },
-                                singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = inputColors,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
+                    }
+
+                    SmartLightPlatform.SMARTTHINGS -> {
+                        SmartThingsConfigSection(
+                            tokenInput = stTokenInput,
+                            onTokenInputChange = { stTokenInput = it; testResult = null },
+                            hasSavedToken = stHasSavedToken,
+                            onClearSavedToken = {
+                                platformVault.clearSmartThingsToken()
+                                stHasSavedToken = false
+                            },
+                            itemId = stItemId,
+                            onItemIdChange = { stItemId = it; testResult = null },
+                            isScene = stIsScene,
+                            onIsSceneChange = { stIsScene = it; testResult = null },
+                            variant = variant,
+                            onVariantChange = { variant = it; testResult = null },
+                            loadingItems = stLoading,
+                            discoveryError = stDiscoveryError,
+                            discoveredItems = stDiscoveredItems,
+                            onDiscoverItems = {
+                                val effectiveToken = stTokenInput.trim().ifBlank {
+                                    platformVault.loadSmartThingsToken().orEmpty()
+                                }
+                                if (stTokenInput.isNotBlank()) {
+                                    platformVault.saveSmartThingsToken(stTokenInput)
+                                    stHasSavedToken = true
+                                    stTokenInput = ""
+                                }
+                                stLoading = true
+                                stDiscoveryError = null
+                                scope.launch {
+                                    val result = SmartHomePlatformController.discoverSmartThings(effectiveToken)
+                                    stLoading = false
+                                    result.onSuccess { list ->
+                                        stDiscoveredItems = list
+                                        if (list.isEmpty()) stDiscoveryError = "Connected, but no switch devices or scenes were found."
+                                    }.onFailure { err ->
+                                        stDiscoveryError = err.localizedMessage ?: "SmartThings discovery failed."
+                                    }
+                                }
+                            },
+                            onSelectItem = { item ->
+                                stItemId = item.id
+                                stIsScene = item.isScene
+                                label = item.name.take(28)
+                                testResult = null
+                            }
+                        )
+                    }
+
+                    SmartLightPlatform.HUBITAT -> {
+                        HubitatConfigSection(
+                            hubIp = hubitatIp,
+                            onHubIpChange = { hubitatIp = it; testResult = null },
+                            makerAppId = hubitatAppId,
+                            onMakerAppIdChange = { hubitatAppId = it; testResult = null },
+                            tokenInput = hubitatTokenInput,
+                            onTokenInputChange = { hubitatTokenInput = it; testResult = null },
+                            hasSavedToken = hubitatHasSavedToken,
+                            onClearSavedToken = {
+                                platformVault.clearHubitatToken()
+                                hubitatHasSavedToken = false
+                            },
+                            deviceId = hubitatDeviceId,
+                            onDeviceIdChange = { hubitatDeviceId = it; testResult = null },
+                            variant = variant,
+                            onVariantChange = { variant = it; testResult = null },
+                            loadingDevices = hubitatLoading,
+                            discoveryError = hubitatDiscoveryError,
+                            discoveredDevices = hubitatDiscoveredDevices,
+                            onDiscoverDevices = {
+                                val effectiveToken = hubitatTokenInput.trim().ifBlank {
+                                    platformVault.loadHubitat()?.accessToken.orEmpty()
+                                }
+                                platformVault.saveHubitat(hubitatIp, hubitatAppId, hubitatTokenInput)
+                                if (hubitatTokenInput.isNotBlank()) {
+                                    hubitatHasSavedToken = true
+                                    hubitatTokenInput = ""
+                                }
+                                hubitatLoading = true
+                                hubitatDiscoveryError = null
+                                scope.launch {
+                                    val result = SmartHomePlatformController.discoverHubitatDevices(hubitatIp, hubitatAppId, effectiveToken)
+                                    hubitatLoading = false
+                                    result.onSuccess { list ->
+                                        hubitatDiscoveredDevices = list
+                                        if (list.isEmpty()) hubitatDiscoveryError = "Connected, but Maker API returned 0 devices."
+                                    }.onFailure { err ->
+                                        hubitatDiscoveryError = err.localizedMessage ?: "Could not reach Hubitat Maker API."
+                                    }
+                                }
+                            },
+                            onSelectDevice = { dev ->
+                                hubitatDeviceId = dev.id
+                                label = dev.label.take(28)
+                                testResult = null
+                            }
+                        )
+                    }
+
+                    SmartLightPlatform.OPENHAB -> {
+                        OpenHabConfigSection(
+                            hostAndPort = openHabHost,
+                            onHostAndPortChange = { openHabHost = it; testResult = null },
+                            itemName = openHabItem,
+                            onItemNameChange = { openHabItem = it; testResult = null },
+                            variant = variant,
+                            onVariantChange = { variant = it; testResult = null }
+                        )
                     }
 
                     SmartLightPlatform.PHILIPS_HUE -> {
@@ -942,14 +1486,174 @@ fun SmartLightPresetDialog(
                             onSelect = { variant = it; testResult = null }
                         )
                     }
+
+                    SmartLightPlatform.ROKU_TV -> {
+                        RokuConfigSection(
+                            rokuIp = rokuIp,
+                            onRokuIpChange = { rokuIp = it; testResult = null },
+                            selectedPreset = rokuPreset,
+                            onPresetChange = { rokuPreset = it; testResult = null },
+                            scanning = scanningRoku,
+                            scanDone = rokuScanDone,
+                            discovered = discoveredRoku,
+                            onScanRoku = {
+                                scanningRoku = true
+                                rokuScanDone = false
+                                scope.launch {
+                                    discoveredRoku = RokuEcpController.discoverRokuDevices()
+                                    if (discoveredRoku.isNotEmpty() && rokuIp.isBlank()) {
+                                        rokuIp = discoveredRoku.first().ip
+                                        label = discoveredRoku.first().name
+                                    }
+                                    scanningRoku = false
+                                    rokuScanDone = true
+                                }
+                            },
+                            onSelectRoku = { dev ->
+                                rokuIp = dev.ip
+                                label = dev.name
+                                testResult = null
+                            }
+                        )
+                    }
+
+                    SmartLightPlatform.SONOS -> {
+                        SonosConfigSection(
+                            sonosIp = sonosIp,
+                            onSonosIpChange = { sonosIp = it; testResult = null },
+                            selectedPreset = sonosPreset,
+                            onPresetChange = { sonosPreset = it; testResult = null },
+                            volumePercent = sonosVolume,
+                            onVolumeChange = { sonosVolume = it; testResult = null }
+                        )
+                    }
+
+                    SmartLightPlatform.SWITCHBOT -> {
+                        SwitchBotConfigSection(
+                            tokenInput = sbTokenInput,
+                            onTokenInputChange = { sbTokenInput = it; testResult = null },
+                            secretInput = sbSecretInput,
+                            onSecretInputChange = { sbSecretInput = it; testResult = null },
+                            hasSavedCreds = sbHasSavedCreds,
+                            onClearSavedCreds = {
+                                platformVault.clearSwitchBot()
+                                sbHasSavedCreds = false
+                            },
+                            deviceId = sbDeviceId,
+                            onDeviceIdChange = { sbDeviceId = it; testResult = null },
+                            commandPreset = sbCommand,
+                            onCommandPresetChange = { sbCommand = it; testResult = null },
+                            loading = sbLoading,
+                            discoveryError = sbDiscoveryError,
+                            discovered = sbDiscoveredDevices,
+                            onDiscoverDevices = {
+                                sbLoading = true
+                                sbDiscoveryError = null
+                                scope.launch {
+                                    val saved = platformVault.loadSwitchBot()
+                                    val tok = sbTokenInput.trim().ifBlank { saved?.token.orEmpty() }
+                                    val sec = sbSecretInput.trim().ifBlank { saved?.secret.orEmpty() }
+                                    if (sbTokenInput.isNotBlank() && sbSecretInput.isNotBlank()) {
+                                        platformVault.saveSwitchBot(tok, sec)
+                                        sbHasSavedCreds = true
+                                        sbTokenInput = ""
+                                        sbSecretInput = ""
+                                    }
+                                    SmartHomePlatformController.discoverSwitchBotDevices(tok, sec)
+                                        .onSuccess { list ->
+                                            sbDiscoveredDevices = list
+                                            if (list.isNotEmpty() && sbDeviceId.isBlank()) {
+                                                sbDeviceId = list.first().deviceId
+                                                label = list.first().deviceName
+                                            }
+                                        }
+                                        .onFailure { err ->
+                                            sbDiscoveryError = err.localizedMessage ?: "Failed to load SwitchBot devices."
+                                        }
+                                    sbLoading = false
+                                }
+                            },
+                            onSelectDevice = { dev ->
+                                sbDeviceId = dev.deviceId
+                                label = dev.deviceName
+                                val lowerType = dev.deviceType.lowercase()
+                                sbCommand = when {
+                                    lowerType.contains("curtain") || lowerType.contains("blind") -> SwitchBotCommandPreset.CURTAIN_OPEN
+                                    lowerType.contains("lock") -> SwitchBotCommandPreset.LOCK
+                                    lowerType.contains("bot") -> SwitchBotCommandPreset.PRESS_BOT
+                                    lowerType.contains("vacuum") || lowerType.contains("k10") || lowerType.contains("s10") -> SwitchBotCommandPreset.VACUUM_START
+                                    else -> SwitchBotCommandPreset.TURN_ON
+                                }
+                                testResult = null
+                            }
+                        )
+                    }
+
+                    SmartLightPlatform.WAKE_ON_LAN -> {
+                        WakeOnLanConfigSection(
+                            macAddress = wolMacAddress,
+                            onMacAddressChange = { wolMacAddress = it; testResult = null }
+                        )
+                    }
+
+                    SmartLightPlatform.TASMOTA -> {
+                        TasmotaConfigSection(
+                            deviceIp = deviceIp,
+                            onDeviceIpChange = { deviceIp = it; testResult = null },
+                            powerChannel = tasmotaChannel,
+                            onPowerChannelChange = { tasmotaChannel = it; testResult = null },
+                            variant = variant,
+                            onVariantChange = { variant = it; testResult = null }
+                        )
+                    }
+
+                    SmartLightPlatform.ESPHOME -> {
+                        EspHomeConfigSection(
+                            host = espHomeHost,
+                            onHostChange = { espHomeHost = it; testResult = null },
+                            domain = espHomeDomain,
+                            onDomainChange = { newDom ->
+                                espHomeDomain = newDom
+                                espHomeEntity = newDom.exampleEntity
+                                testResult = null
+                            },
+                            entityId = espHomeEntity,
+                            onEntityIdChange = { espHomeEntity = it; testResult = null },
+                            variant = variant,
+                            onVariantChange = { variant = it; testResult = null }
+                        )
+                    }
+
+                    SmartLightPlatform.PHONE_UTILITY -> {
+                        PhoneUtilityConfigSection(
+                            selectedPreset = phoneUtilityPreset,
+                            onSelectPreset = { p ->
+                                phoneUtilityPreset = p
+                                label = p.title
+                                testResult = null
+                            }
+                        )
+                    }
                 }
 
-                if (variant != LightActionVariant.TOGGLE ||
-                    platform == SmartLightPlatform.IFTTT ||
-                    platform == SmartLightPlatform.AQARA ||
-                    platform == SmartLightPlatform.HOME_ASSISTANT ||
-                    platform == SmartLightPlatform.PHILIPS_HUE
-                ) {
+                val supportsTogglePair = when (platform) {
+                    SmartLightPlatform.IFTTT, SmartLightPlatform.AQARA, SmartLightPlatform.PHILIPS_HUE -> true
+                    SmartLightPlatform.HOME_ASSISTANT -> haMode == HomeAssistantMode.WEBHOOK ||
+                        (haMode == HomeAssistantMode.REST_ENTITY &&
+                            (haEntityId.trim().lowercase().startsWith("climate.") || variant != LightActionVariant.TOGGLE))
+                    SmartLightPlatform.AMAZON_ALEXA -> alexaMode != AlexaTriggerMode.OPEN_APP
+                    SmartLightPlatform.SMARTTHINGS -> !stIsScene && variant != LightActionVariant.TOGGLE
+                    SmartLightPlatform.ROKU_TV, SmartLightPlatform.WAKE_ON_LAN -> false
+                    SmartLightPlatform.SONOS -> sonosPreset in setOf(
+                        SonosActionPreset.PLAY, SonosActionPreset.PAUSE, SonosActionPreset.MUTE, SonosActionPreset.UNMUTE
+                    )
+                    SmartLightPlatform.SWITCHBOT -> sbCommand.oppCommand != null
+                    SmartLightPlatform.ESPHOME -> espHomeDomain != EspHomeDomain.BUTTON &&
+                        (variant != LightActionVariant.TOGGLE || espHomeDomain == EspHomeDomain.LOCK)
+                    SmartLightPlatform.PHONE_UTILITY -> phoneUtilityPreset == PhoneUtilityPreset.BEDSIDE_SLEEP
+                    else -> variant != LightActionVariant.TOGGLE
+                }
+                if (supportsTogglePair) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -974,7 +1678,7 @@ fun SmartLightPresetDialog(
                     }
                 }
 
-                // Multi-Light Scene option (e.g. combine Kasa KL125 + Tapo L535 on 1 tag!)
+                // Multi-Device Scene option (e.g. combine Kasa + Home Assistant + Alexa on 1 tag!)
                 if (hasExistingRealActions) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -987,7 +1691,7 @@ fun SmartLightPresetDialog(
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
-                                text = "Keep your other light(s) so 1 tap controls multiple bulbs",
+                                text = "Keep your other actions so 1 tap controls multiple devices",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1015,13 +1719,10 @@ fun SmartLightPresetDialog(
                         )
                     }
                 } else {
-                    // Live Test Light Action Button BEFORE writing NFC tag!
+                    // Live Test Action Button BEFORE writing NFC tag!
                     FilledTonalButton(
                         onClick = {
-                            if (platform == SmartLightPlatform.TPLINK_TAPO) {
-                                tapoStore.saveCredentials(tapoEmail, tapoPassword)
-                                tapoCredsSaved = true
-                            }
+                            persistCurrentPlatformCredentials()
                             testing = true
                             testResult = null
                             scope.launch {
@@ -1046,11 +1747,11 @@ fun SmartLightPresetDialog(
                                 color = MaterialTheme.colorScheme.secondary
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Testing Light...")
+                            Text("Testing Action...")
                         } else {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Test Light Action Now")
+                            Text("Test Action Now")
                         }
                     }
                 }
@@ -1115,10 +1816,7 @@ fun SmartLightPresetDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (platform == SmartLightPlatform.TPLINK_TAPO) {
-                        tapoStore.saveCredentials(tapoEmail, tapoPassword)
-                        tapoCredsSaved = true
-                    }
+                    persistCurrentPlatformCredentials()
                     onApplyPreset(
                         previewPair,
                         enableTogglePair && previewPair.secondaryAction != null,
@@ -1131,9 +1829,9 @@ fun SmartLightPresetDialog(
             ) {
                 Text(
                     when {
-                        hasExistingRealActions && appendToExisting -> "Add Light to Tag"
+                        hasExistingRealActions && appendToExisting -> "Add Action to Tag"
                         enableTogglePair && previewPair.secondaryAction != null -> "Apply Toggle Pair"
-                        else -> "Apply Light Action"
+                        else -> "Apply Smart Action"
                     }
                 )
             }
@@ -1142,30 +1840,4 @@ fun SmartLightPresetDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
-}
-
-@Composable
-private fun VariantPickerRow(
-    selected: LightActionVariant,
-    allowNativeToggle: Boolean,
-    onSelect: (LightActionVariant) -> Unit
-) {
-    val options = if (allowNativeToggle) {
-        LightActionVariant.entries
-    } else {
-        listOf(LightActionVariant.OFF, LightActionVariant.ON)
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        options.forEach { v ->
-            FilterChip(
-                selected = selected == v,
-                onClick = { onSelect(v) },
-                label = { Text(v.label, style = MaterialTheme.typography.labelSmall) },
-                modifier = Modifier.weight(1f)
-            )
-        }
-    }
 }

@@ -20,10 +20,10 @@ What you expected to happen instead.
 - **Phone Model**: (e.g., Google Pixel 9, Samsung Galaxy S23)
 - **Android Version**: (e.g., Android 15)
 - **TapNC Version**: (visible at top of Diagnostic Log)
-- **NFC Tag Chip**: (e.g., NTAG215)
-- **Smart Light / Hub Brand & Model**: (e.g., TP-Link Kasa KL125, Tapo L535, Aqara T2)
+- **NFC Tag Chip**: (e.g., NTAG213, NTAG215, NTAG216, MIFARE Classic/Ultralight, DESFire, Type 5)
+- **Smart Device / Hub / Platform**: (e.g., Home Assistant, Roku TV, Sonos, SwitchBot, ESPHome, Kasa/Tapo)
 
 ## Diagnostic Log (Optional)
-Paste the exported TapNC Diagnostic Log below (double-check that no personal info is included):
+Keep **Privacy-Safe Export** ON in TapNC's Diagnostic Debug Log (masks secrets, LAN IPs, MAC addresses, Tag UIDs, and User IDs) before pasting below:
 ```text
 ```

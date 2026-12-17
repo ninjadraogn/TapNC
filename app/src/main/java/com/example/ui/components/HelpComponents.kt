@@ -137,32 +137,32 @@ fun TapFlowQuickGuideDialog(
                 GuideSectionCard(
                     icon = Icons.Rounded.EditNote,
                     accent = MaterialTheme.colorScheme.tertiary,
-                    title = "Studio Tab (Write Tags)",
-                    description = "Build routines with the Light Wizard or Gemini AI, choose Single / Toggle / Schedule behavior, test your lights live, and write or batch-clone onto NTAG215 stickers (504 bytes max)."
+                    title = "Studio Tab (Write Any NFC Tag)",
+                    description = "Pick your target NFC chip (NTAG213 144B, NTAG215 504B, NTAG216 888B, MIFARE Classic 1K, Type 4 DESFire/NTAG 424, Type 5 ISO 15693, or Auto), build scenes with Device Presets or AI, test actions live, and write or batch clone."
                 )
                 GuideSectionCard(
                     icon = Icons.Rounded.Lightbulb,
                     accent = MaterialTheme.colorScheme.secondary,
-                    title = "Supported Smart Lights",
-                    description = "• TP-Link Kasa (e.g. KL125): Instant direct Wi-Fi control, no password or cloud needed.\n• TP-Link Tapo (e.g. L535): Direct Wi-Fi control using your TP-Link login (stored encrypted on this phone only, never on the NFC tag).\n• Aqara (LED Bulb T2 / Hub E1): Controlled via IFTTT (Aqara Home) or Home Assistant.\n• Also supports LIFX, Philips Hue, Home Assistant, Shelly, and WLED."
+                    title = "Smart Devices & Daily Presets",
+                    description = "• TV & Audio: Roku TV/Stick (auto Wi-Fi scan) & Sonos Speakers (100% local LAN).\n• Blinds, Locks & Bots: SwitchBot API v1.1 (Curtains, Blind Tilt, Fingerbots, Smart Locks, Vacuums, IR AC/TV).\n• Climate, Garage & Relays: Home Assistant (climate, cover, lock, vacuum, media_player, fan, light, scene), ESPHome, Tasmota, Shelly.\n• PC & Offline Phone Presets: Wake-on-LAN (fits on 144B NTAG213!) + Laundry Timer, Bedside Sleep DND, Desk Pomodoro, Car Mode, Wi-Fi Panel.\n• Also supports Amazon Alexa, SmartThings, Hubitat, openHAB, Kasa, Tapo, Hue, LIFX, WLED, Aqara, and IFTTT."
                 )
                 GuideSectionCard(
                     icon = Icons.Rounded.Nfc,
                     accent = MaterialTheme.colorScheme.tertiary,
-                    title = "Using Tags on Other Phones",
-                    description = "• Android (TapNC): Auto-pins TapNC so other Android phones launch it on tap and run Kasa/Tapo tags right away in Guest Tap Mode (no Google sign-in required; Tapo prompts once to save your TP-Link login on that phone).\n• Any Phone / iPhone (No App): Switch 'Works On' to Any Phone / iPhone with an IFTTT Webhook (linked to Kasa, Tapo, or Aqara) so any phone triggers the light with zero app installed."
+                    title = "Works on Any Phone (No Google Required)",
+                    description = "• Local On-Device Mode: Run TapNC completely offline without Google Play Services or Firebase — routines, tag catalogs, and logs stay privately on your phone.\n• Android Guest Tap Mode: Family & guests can tap stickers with zero sign-in.\n• Any Phone / iPhone (No App): Switch 'Works On' to Any Phone / iPhone with Home Assistant Companion URLs, Alexa URL Triggers, Tasmota/Shelly GET, or IFTTT Webhooks."
                 )
                 GuideSectionCard(
                     icon = Icons.Rounded.Memory,
                     accent = MaterialTheme.colorScheme.primary,
-                    title = "Lab Tab (Tag Inspector)",
-                    description = "Hold any NFC tag to inspect its UID, 135-page memory hex dump, lock bits, set or remove a 4-character password, erase it, or bind custom smart rules."
+                    title = "Lab Tab (Multi-Chip Tag Inspector)",
+                    description = "Inspect NTAG213/215/216 (with full page hex dump & 4-char password protection), MIFARE Classic/Ultralight, Type 4 (DESFire / NTAG 424), Type 5 (ISO 15693), FeliCa, or UID-only cards (bind transit cards or hotel keys to automations via Smart Rules!)."
                 )
                 GuideSectionCard(
                     icon = Icons.Rounded.AutoAwesome,
                     accent = MaterialTheme.colorScheme.secondary,
-                    title = "AI Tab (TapNC Architect)",
-                    description = "Chat with Gemini to design multi-step smart home tags or shrink oversized JSON payloads so they fit under the 504-byte NTAG215 limit."
+                    title = "AI Tab (Bring Your Own AI)",
+                    description = "Tap the top-bar Settings button to pick Built-in Gemini, OpenAI, Anthropic Claude, OpenRouter, a direct Gemini API key, a self-hosted Ollama / Local LLM server on your Wi-Fi, or turn AI completely off."
                 )
             }
         },

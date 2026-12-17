@@ -20,7 +20,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
-class TapFlowRepository(private val db: FirebaseFirestore) {
+class TapFlowRepository(private val db: FirebaseFirestore) : TapFlowDataStore {
+
+    override val isCloudSynced: Boolean = true
 
     // Always bind to the single provisioned custom database ID (never parameterless default).
     constructor(context: Context) : this(
@@ -41,7 +43,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         return cleaned.take(120).ifBlank { "doc_${System.currentTimeMillis()}" }
     }
 
-    fun observeRoutines(): Flow<List<RoutineDocument>> = flow {
+    override fun observeRoutines(): Flow<List<RoutineDocument>> = flow {
         val uid = requireUserId()
         val path = "users/$uid/routines"
         emitAll(
@@ -68,7 +70,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    fun observeTags(): Flow<List<NfcTagDocument>> = flow {
+    override fun observeTags(): Flow<List<NfcTagDocument>> = flow {
         val uid = requireUserId()
         val path = "users/$uid/tags"
         emitAll(
@@ -95,7 +97,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    fun observeExecutionLogs(): Flow<List<ExecutionLogDocument>> = flow {
+    override fun observeExecutionLogs(): Flow<List<ExecutionLogDocument>> = flow {
         val uid = requireUserId()
         val path = "users/$uid/execution_logs"
         emitAll(
@@ -123,7 +125,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         )
     }
 
-    suspend fun createRoutine(
+    override suspend fun createRoutine(
         name: String,
         room: String,
         iconKey: String,
@@ -169,7 +171,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun updateRoutine(
+    override suspend fun updateRoutine(
         routineId: String,
         name: String,
         room: String,
@@ -209,7 +211,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun recordRoutineTriggered(routineId: String): Result<Unit> {
+    override suspend fun recordRoutineTriggered(routineId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/routines/$routineId"
         return try {
             val uid = requireUserId()
@@ -231,7 +233,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun getRoutineOnce(routineId: String): RoutineDocument? {
+    override suspend fun getRoutineOnce(routineId: String): RoutineDocument? {
         if (routineId.isBlank()) return null
         return try {
             val uid = requireUserId()
@@ -253,7 +255,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
      * Checks whether [tagUid] exists in the signed-in user's own Firestore tag catalog
      * and its stored payload matches [rawPayload] (constant-time SHA-256 comparison).
      */
-    suspend fun isKnownUserTagPayload(tagUid: String, rawPayload: String): Boolean {
+    override suspend fun isKnownUserTagPayload(tagUid: String, rawPayload: String): Boolean {
         if (tagUid.isBlank() || rawPayload.isBlank()) return false
         return try {
             val uid = requireUserId()
@@ -278,7 +280,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun deleteRoutine(routineId: String): Result<Unit> {
+    override suspend fun deleteRoutine(routineId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/routines/$routineId"
         return try {
             val uid = requireUserId()
@@ -295,7 +297,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun upsertTagRecord(
+    override suspend fun upsertTagRecord(
         tagUid: String,
         label: String,
         room: String?,
@@ -373,7 +375,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun recordTagTapped(tagUid: String): Result<Unit> {
+    override suspend fun recordTagTapped(tagUid: String): Result<Unit> {
         val docId = sanitizeDocId("tag_${tagUid.replace(":", "")}")
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/tags/$docId"
         return try {
@@ -397,7 +399,7 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun deleteTagRecord(tagId: String): Result<Unit> {
+    override suspend fun deleteTagRecord(tagId: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/tags/$tagId"
         return try {
             val uid = requireUserId()
@@ -414,14 +416,14 @@ class TapFlowRepository(private val db: FirebaseFirestore) {
         }
     }
 
-    suspend fun addExecutionLog(
+    override suspend fun addExecutionLog(
         routineName: String,
         routineId: String?,
         tagUid: String?,
         triggerSource: TriggerSource,
         status: ExecutionStatus,
         stepSummary: String,
-        errorDetail: String? = null
+        errorDetail: String?
     ): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/execution_logs"
         return try {
