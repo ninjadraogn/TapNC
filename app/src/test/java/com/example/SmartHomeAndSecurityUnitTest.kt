@@ -11,11 +11,13 @@ import com.example.automation.SmartHomePlatformController
 import com.example.automation.SmartLightPresetBuilder
 import com.example.automation.SonosActionPreset
 import com.example.automation.SwitchBotCommandPreset
+import com.example.automation.TagBehaviorMode
 import com.example.automation.WakeOnLanController
 import com.example.diagnostics.DebugLogStore
 import com.example.nfc.NfcTagProfile
 import com.example.nfc.Ntag215PayloadCodec
 import com.example.nfc.Ntag21xConfigPages
+import com.example.nfc.RoutineSchemaValidator
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -330,5 +332,42 @@ class SmartHomeAndSecurityUnitTest {
 
         val oversizedJson = "{\"v\":1,\"n\":\"" + "X".repeat(9000) + "\",\"a\":[]}"
         assertNull(Ntag215PayloadCodec.parseRoutineJson(oversizedJson))
+    }
+
+    @Test
+    fun toggleModeCodesAndInlineSecretChecksMatchRuntime() {
+        assertEquals("tog", TagBehaviorMode.TOGGLE.shortCode)
+        assertEquals(TagBehaviorMode.TOGGLE, TagBehaviorMode.fromCodeSafe("tog"))
+        assertEquals(TagBehaviorMode.TOGGLE, TagBehaviorMode.fromCodeSafe("tgl"))
+        assertEquals(TagBehaviorMode.TIME_OF_DAY, TagBehaviorMode.fromCodeSafe("tod"))
+        assertEquals(TagBehaviorMode.STANDARD, TagBehaviorMode.fromCodeSafe("unknown"))
+
+        val haTemplate = RoutineSchemaValidator.SAMPLE_TEMPLATES.first { it.id == "home_assistant" }
+        assertTrue(haTemplate.json.contains("\"mode\":\"tog\""))
+        assertFalse(haTemplate.json.contains("\"mode\":\"tgl\""))
+
+        assertTrue(
+            RoutineSchemaValidator.containsEmbeddedSecret(
+                """{"v":1,"n":"IFTTT","a":[{"t":"wh","u":"https://maker.ifttt.com/trigger/bed/with/key/abc123"}]}"""
+            )
+        )
+        assertFalse(RoutineSchemaValidator.containsEmbeddedSecret(""))
+    }
+
+    @Test
+    fun routineExecutorBlocksMetadataHostsIpv6LoopbackAndUnsafeGoogleHomeUris() {
+        assertTrue(RoutineExecutor.isBlockedLoopbackOrMetadataHost("metadata.google.internal"))
+        assertTrue(RoutineExecutor.isBlockedLoopbackOrMetadataHost("169.254.169.254."))
+        assertTrue(RoutineExecutor.isBlockedLoopbackOrMetadataHost("0:0:0:0:0:0:0:1"))
+        assertTrue(RoutineExecutor.isBlockedLoopbackOrMetadataHost("::127.0.0.1"))
+        assertTrue(RoutineExecutor.isBlockedLoopbackOrMetadataHost("0:0:0:0:0:ffff:127.0.0.1"))
+
+        assertTrue(RoutineExecutor.isAllowedExternalUriScheme("googlehome://routines"))
+        assertTrue(RoutineExecutor.isAllowedExternalUriScheme("https://home.google.com/"))
+        assertFalse(RoutineExecutor.isAllowedExternalUriScheme("https://user:pass@home.google.com/"))
+        assertFalse(RoutineExecutor.isAllowedExternalUriScheme("https://169.254.169.254/latest"))
+        assertFalse(RoutineExecutor.isAllowedExternalUriScheme("googlehome://user:pass@routines"))
+        assertFalse(RoutineExecutor.isAllowedExternalUriScheme("googlehome://routines\r\nHost: evil"))
+        assertFalse(RoutineExecutor.isAllowedExternalUriScheme("intent://scan/#Intent;end"))
     }
 }

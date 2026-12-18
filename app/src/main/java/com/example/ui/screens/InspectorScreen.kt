@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FactCheck
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Nfc
@@ -79,6 +80,7 @@ fun InspectorScreen(
     onArmBatchClone: (json: String, label: String) -> Unit,
     onSaveSmartRule: (TagSmartRule) -> Unit,
     onLoadJsonToWriter: (String, String) -> Unit,
+    onOpenSchemaValidator: (String) -> Unit = {},
     onDeleteTagRecord: (String) -> Unit
 ) {
     var showLockConfirmDialog by remember { mutableStateOf(false) }
@@ -286,6 +288,68 @@ fun InspectorScreen(
             }
         }
 
+        // 1b. JSON Schema Validator Lab Card
+        item {
+            ConsoleCard(
+                borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FactCheck,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "JSON Schema Validator",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Verify custom payloads against Google Home, Webhook, HA, Alexa & LAN specs",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                FilledTonalButton(
+                    onClick = {
+                        val seed = latestInspection?.decodedJson?.takeIf { it.isNotBlank() }
+                            ?: com.example.nfc.RoutineSchemaValidator.SAMPLE_TEMPLATES.first().json
+                        onOpenSchemaValidator(seed)
+                    },
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("lab_open_schema_validator_button")
+                ) {
+                    Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Open JSON Schema Validator")
+                }
+            }
+        }
+
         // 2. Live Scanned Physical Tag Card
         if (latestInspection != null) {
             item {
@@ -301,7 +365,8 @@ fun InspectorScreen(
                     },
                     onLoadIntoWriter = { json ->
                         onLoadJsonToWriter(json, latestInspection.parsedPayload?.routineName ?: "Scanned Tag")
-                    }
+                    },
+                    onValidateSchema = { json -> onOpenSchemaValidator(json) }
                 )
             }
         }
@@ -381,7 +446,8 @@ private fun InspectionTelemetryCard(
     onOpenHexDump: () -> Unit,
     onConfigureRule: () -> Unit,
     onBatchClone: (String) -> Unit,
-    onLoadIntoWriter: (String) -> Unit
+    onLoadIntoWriter: (String) -> Unit,
+    onValidateSchema: (String) -> Unit
 ) {
     val fraction = if (inspection.usableCapacityBytes > 0) {
         (inspection.currentUsedBytes.toFloat() / inspection.usableCapacityBytes.toFloat()).coerceIn(0f, 1f)
@@ -599,6 +665,22 @@ private fun InspectionTelemetryCard(
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Batch Clone")
                 }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            FilledTonalButton(
+                onClick = { onValidateSchema(inspection.decodedJson) },
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                    contentColor = MaterialTheme.colorScheme.primary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("validate_inspected_tag_schema_button")
+            ) {
+                Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Validate Tag JSON Schema")
             }
         }
     }

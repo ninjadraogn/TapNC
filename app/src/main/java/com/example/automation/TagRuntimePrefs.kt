@@ -11,10 +11,13 @@ enum class TagBehaviorMode(val shortCode: String, val displayLabel: String) {
     TIME_OF_DAY("tod", "Time-of-Day Schedule");
 
     companion object {
-        fun fromCodeSafe(raw: String?): TagBehaviorMode =
-            entries.firstOrNull {
-                it.shortCode.equals(raw, ignoreCase = true) || it.name.equals(raw, ignoreCase = true)
+        fun fromCodeSafe(raw: String?): TagBehaviorMode {
+            val normalized = raw?.trim()?.lowercase() ?: return STANDARD
+            if (normalized == "tgl") return TOGGLE
+            return entries.firstOrNull {
+                it.shortCode.equals(normalized, ignoreCase = true) || it.name.equals(normalized, ignoreCase = true)
             } ?: STANDARD
+        }
     }
 }
 

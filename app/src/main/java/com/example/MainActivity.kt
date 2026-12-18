@@ -117,6 +117,7 @@ import com.example.ui.screens.DebugLogBottomSheet
 import com.example.ui.screens.ExecutionReportDialog
 import com.example.ui.screens.GuestTagTrustDialog
 import com.example.ui.screens.InspectorScreen
+import com.example.ui.screens.JsonSchemaValidatorSheet
 import com.example.ui.screens.NfcArmedDialog
 import com.example.ui.screens.NfcResultDialog
 import com.example.ui.screens.RoutinesScreen
@@ -642,6 +643,7 @@ private fun TapNcConsoleShell(
     var currentTab by rememberSaveable { mutableStateOf(TapFlowTab.ROUTINES) }
     var showQuickGuide by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var schemaValidatorInitialJson by remember { mutableStateOf<String?>(null) }
 
     if (showQuickGuide) {
         TapFlowQuickGuideDialog(onDismiss = { showQuickGuide = false })
@@ -690,6 +692,20 @@ private fun TapNcConsoleShell(
             },
             onSwitchToGoogleSignIn = onSwitchToGoogleSignIn,
             onDismiss = { showSettingsDialog = false }
+        )
+    }
+
+    schemaValidatorInitialJson?.let { initialJson ->
+        JsonSchemaValidatorSheet(
+            initialJson = initialJson,
+            initialTagProfile = writerState.targetTagProfile,
+            initialIncludeAar = writerState.includeAar,
+            onApplyToStudio = { minifiedJson, label ->
+                viewModel.loadRawJsonIntoWriter(minifiedJson, label)
+                schemaValidatorInitialJson = null
+                currentTab = TapFlowTab.WRITE
+            },
+            onDismiss = { schemaValidatorInitialJson = null }
         )
     }
 
@@ -1017,6 +1033,7 @@ private fun TapNcConsoleShell(
                                         onUpdatePasswords = { np, up -> viewModel.updatePasswords(np, up) },
                                         onGenerateWithAi = { viewModel.generateRoutineWithGemini(it) },
                                         onOptimizeLowLatency = { viewModel.optimizeCurrentJsonLowLatency() },
+                                        onOpenSchemaValidator = { json -> schemaValidatorInitialJson = json },
                                         onSaveRoutineToCloud = { viewModel.saveDraftRoutineToCloud() },
                                         onArmWriteToTag = { viewModel.armWriteFromDraft() },
                                         onArmBatchClone = { viewModel.armBatchCloneFromDraft() }
@@ -1037,6 +1054,7 @@ private fun TapNcConsoleShell(
                                             viewModel.loadRawJsonIntoWriter(json, label)
                                             currentTab = TapFlowTab.WRITE
                                         },
+                                        onOpenSchemaValidator = { json -> schemaValidatorInitialJson = json },
                                         onDeleteTagRecord = { viewModel.deleteTagRecord(it) }
                                     )
 

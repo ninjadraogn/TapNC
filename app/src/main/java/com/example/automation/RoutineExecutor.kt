@@ -140,6 +140,17 @@ class RoutineExecutor(private val context: Context) {
             val pm = context.packageManager
 
             try {
+                // 0. Enforce safe scheme/host policy before routing any external URI
+                if (lower != "voice" && lower != "assistant" && !isAllowedExternalUriScheme(rawTarget)) {
+                    DebugLogStore.security("Blocked unsafe URI scheme", "target=$rawTarget")
+                    return@withContext StepExecutionResult(
+                        action = action,
+                        succeeded = false,
+                        message = "Blocked unsafe or malformed URI in '$rawTarget' (only safe https://, googlehome://, assistant://, and voice:// targets are permitted)",
+                        latencyMs = System.currentTimeMillis() - startMs
+                    )
+                }
+
                 // 1. Voice Assistant trigger (assistant://voice or voice://)
                 if (lower.startsWith("assistant://") || lower.startsWith("voice://") || lower == "voice" || lower == "assistant") {
                     val voiceIntent = Intent(Intent.ACTION_VOICE_COMMAND).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -302,14 +313,31 @@ class RoutineExecutor(private val context: Context) {
         }
 
         /**
-         * Restricts ACTION_VIEW deep links triggered from NFC tags to safe schemes only.
+         * Restricts ACTION_VIEW deep links triggered from NFC tags to safe schemes,
+         * rejecting whitespace/control characters, embedded user:pass@, and loopback/metadata hosts on HTTPS.
          */
         internal fun isAllowedExternalUriScheme(rawUri: String): Boolean {
-            val lower = rawUri.trim().lowercase()
-            return lower.startsWith("https://") ||
-                lower.startsWith("googlehome://") ||
-                lower.startsWith("assistant://") ||
-                lower.startsWith("voice://")
+            val trimmed = rawUri.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isISOControl() || it.isWhitespace() }) {
+                return false
+            }
+            val parsed = try {
+                java.net.URI(trimmed)
+            } catch (_: Exception) {
+                return false
+            }
+            val scheme = parsed.scheme?.lowercase().orEmpty()
+            if (!parsed.rawUserInfo.isNullOrEmpty()) {
+                return false
+            }
+            return when (scheme) {
+                "googlehome", "assistant", "voice" -> true
+                "https" -> {
+                    val host = parsed.host?.trim()?.lowercase()?.trim('[', ']')?.trimEnd('.').orEmpty()
+                    host.isNotEmpty() && !isBlockedLoopbackOrMetadataHost(host)
+                }
+                else -> false
+            }
         }
 
         /**
@@ -334,7 +362,7 @@ class RoutineExecutor(private val context: Context) {
             if (!parsed.rawUserInfo.isNullOrEmpty()) {
                 return "Embedded credentials in URL (user:pass@host) are not allowed"
             }
-            val host = parsed.host?.trim()?.lowercase()?.trim('[', ']').orEmpty()
+            val host = parsed.host?.trim()?.lowercase()?.trim('[', ']')?.trimEnd('.').orEmpty()
             if (host.isEmpty()) {
                 return "Webhook URL is missing a valid host"
             }
@@ -347,16 +375,30 @@ class RoutineExecutor(private val context: Context) {
             return null
         }
 
-        internal fun isBlockedLoopbackOrMetadataHost(host: String): Boolean {
-            if (host == "localhost" || host.endsWith(".localhost") || host == "::1" || host == "0.0.0.0" || host == "::") {
+        internal fun isBlockedLoopbackOrMetadataHost(rawHost: String): Boolean {
+            val host = rawHost.trim().lowercase().trim('[', ']').trimEnd('.')
+            if (host.isEmpty()) return true
+            if (host == "localhost" || host.endsWith(".localhost") ||
+                host == "metadata.google.internal" || host.endsWith(".metadata.google.internal") ||
+                host == "metadata.goog" ||
+                host == "::1" || host == "0.0.0.0" || host == "::" ||
+                host == "0:0:0:0:0:0:0:1" || host == "0:0:0:0:0:0:0:0"
+            ) {
                 return true
             }
-            if (host.startsWith("fe80:") || host.startsWith("127.") || host.startsWith("169.254.") || host.startsWith("0.")) {
+            if (host.startsWith("fe80:") || host.startsWith("127.") || host.startsWith("169.254.") || host.startsWith("0.") ||
+                host.startsWith("::127.") || host.startsWith("::169.254.") || host.startsWith("::0.")
+            ) {
                 return true
             }
             // Block IPv4-mapped IPv6 loopback/metadata/unspecified forms (e.g. ::ffff:127.0.0.1, ::ffff:7f00:1, ::ffff:a9fe:a9fe)
-            if (host.startsWith("::ffff:")) {
-                val mapped = host.removePrefix("::ffff:")
+            val mappedPrefix = when {
+                host.startsWith("::ffff:") -> "::ffff:"
+                host.startsWith("0:0:0:0:0:ffff:") -> "0:0:0:0:0:ffff:"
+                else -> null
+            }
+            if (mappedPrefix != null) {
+                val mapped = host.removePrefix(mappedPrefix)
                 if (mapped.startsWith("127.") || mapped.startsWith("169.254.") || mapped.startsWith("0.") ||
                     mapped.startsWith("7f") || mapped.startsWith("a9fe") || mapped.startsWith("0:")
                 ) {

@@ -499,4 +499,145 @@ class Ntag215PayloadCodecTest {
         assertFalse(clean.contains("AIzaSyD1234567890"))
         assertFalse(clean.contains("hubitatSecret123"))
     }
+
+    @Test
+    fun routineSchemaValidatorChecksAllPlatformsSecurityAndCapacity() {
+        // 1. Every built-in sample template validates as VALID under its own platform profile and Auto
+        for (sample in com.example.nfc.RoutineSchemaValidator.SAMPLE_TEMPLATES) {
+            val report = com.example.nfc.RoutineSchemaValidator.validate(
+                rawJson = sample.json,
+                profile = sample.profile,
+                targetTagProfile = com.example.nfc.NfcTagProfile.NTAG215,
+                includeAar = true
+            )
+            assertEquals(
+                "Sample '${sample.id}' should be VALID, got checks=${report.checks}",
+                com.example.nfc.SchemaValidationStatus.VALID,
+                report.status
+            )
+            assertTrue("Expected non-empty detected platforms for ${sample.id}", report.detectedPlatforms.isNotEmpty())
+        }
+
+        // 2. Google Home profile rejects dangerous URI schemes and mismatched platforms
+        val badGh = com.example.nfc.RoutineSchemaValidator.validate(
+            rawJson = """{"v":1,"n":"Bad","a":[{"t":"gh","u":"javascript:alert(1)"}]}""",
+            profile = com.example.nfc.RoutineSchemaProfile.GOOGLE_HOME
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.INVALID, badGh.status)
+        assertTrue(badGh.errorCount >= 1)
+
+        // 3. Webhook profile blocks SSRF metadata IPs, bad HTTP methods, invalid JSON bodies, and unsafe headers
+        val badWebhook = com.example.nfc.RoutineSchemaValidator.validate(
+            rawJson = """{"v":1,"n":"Bad Hook","a":[{"t":"wh","u":"http://169.254.169.254/latest","m":"TRACE","b":"{broken","h":"Host: evil.example"}]}""",
+            profile = com.example.nfc.RoutineSchemaProfile.WEBHOOK
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.INVALID, badWebhook.status)
+        assertTrue(badWebhook.errorCount >= 4)
+
+        // 4. Inline secret in IFTTT webhook warns rather than silently passing
+        val leakyWebhook = com.example.nfc.RoutineSchemaValidator.validate(
+            rawJson = """{"v":1,"n":"IFTTT","a":[{"t":"wh","u":"https://maker.ifttt.com/trigger/bed/with/key/abc123","m":"POST"}]}""",
+            profile = com.example.nfc.RoutineSchemaProfile.WEBHOOK
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.VALID_WITH_WARNINGS, leakyWebhook.status)
+        assertTrue(leakyWebhook.warningCount >= 1)
+
+        // 5. Home Assistant invalid entity and mismatched Alexa profile fail cleanly
+        val badHa = com.example.nfc.RoutineSchemaValidator.validate(
+            rawJson = """{"v":1,"n":"HA","a":[{"t":"wh","u":"ha://call/light/toggle?entity=missingdot"}]}""",
+            profile = com.example.nfc.RoutineSchemaProfile.HOME_ASSISTANT
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.INVALID, badHa.status)
+
+        val wrongProfile = com.example.nfc.RoutineSchemaValidator.validate(
+            rawJson = """{"v":1,"n":"HA","a":[{"t":"wh","u":"ha://tag/nightstand_1"}]}""",
+            profile = com.example.nfc.RoutineSchemaProfile.ALEXA
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.INVALID, wrongProfile.status)
+
+        // 6. NTAG213 144-byte capacity enforcement flags oversized routines
+        val tooBigFor213 = com.example.nfc.RoutineSchemaValidator.validate(
+            rawJson = com.example.nfc.RoutineSchemaValidator.SAMPLE_TEMPLATES.first { it.id == "local_lan" }.json,
+            profile = com.example.nfc.RoutineSchemaProfile.LOCAL_LAN,
+            targetTagProfile = com.example.nfc.NfcTagProfile.NTAG213,
+            includeAar = false
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.INVALID, tooBigFor213.status)
+        assertFalse(tooBigFor213.capacityResult.withinCapacity)
+    }
+
+    @Test
+    fun routineSchemaValidatorEnforcesToggleSonosAndCredentialGuards() {
+        // 1. Ntag215PayloadCodec compact toggle ('tog') passes validator cleanly
+        val compactToggle = Ntag215PayloadCodec.buildCompactRoutineJson(
+            routineName = "Nightstand",
+            routineId = "",
+            behaviorMode = TagBehaviorMode.TOGGLE,
+            scheduleStartHour = 21,
+            scheduleEndHour = 6,
+            actions = listOf(
+                RoutineActionData(
+                    type = ActionType.WEBHOOK.name,
+                    label = "Off",
+                    target = "ha://call/light/turn_off?entity=light.bedroom"
+                )
+            ),
+            secondaryActions = listOf(
+                RoutineActionData(
+                    type = ActionType.WEBHOOK.name,
+                    label = "On",
+                    target = "ha://call/light/turn_on?entity=light.bedroom"
+                )
+            )
+        )
+        val toggleReport = com.example.nfc.RoutineSchemaValidator.validate(
+            rawJson = compactToggle,
+            profile = com.example.nfc.RoutineSchemaProfile.HOME_ASSISTANT,
+            targetTagProfile = com.example.nfc.NfcTagProfile.NTAG215
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.VALID, toggleReport.status)
+        assertEquals("tog", toggleReport.rootSummary?.behaviorMode)
+
+        // 2. Sonos validator aligns with SonosLanController (supports 'volume', rejects unsupported 'playpause')
+        val validSonosVolume = """{"v":1,"n":"Sonos","a":[{"t":"wh","l":"Vol","u":"sonos://192.168.1.90/volume/35"}]}"""
+        val volReport = com.example.nfc.RoutineSchemaValidator.validate(
+            validSonosVolume,
+            profile = com.example.nfc.RoutineSchemaProfile.LOCAL_LAN
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.VALID, volReport.status)
+
+        val unsupportedPlayPause = """{"v":1,"n":"Sonos","a":[{"t":"wh","l":"PP","u":"sonos://192.168.1.90/playpause"}]}"""
+        val ppReport = com.example.nfc.RoutineSchemaValidator.validate(
+            unsupportedPlayPause,
+            profile = com.example.nfc.RoutineSchemaProfile.LOCAL_LAN
+        )
+        assertEquals(com.example.nfc.SchemaValidationStatus.INVALID, ppReport.status)
+
+        // 3. Google Home HTTPS userinfo/metadata + platform URI embedded credentials + self-launch are rejected
+        val unsafeActions = """{
+          "v": 1,
+          "n": "Unsafe",
+          "a": [
+            {"t": "gh", "u": "https://user:pass@home.google.com/"},
+            {"t": "wh", "u": "ha://user:pass@call/light/toggle?entity=light.bed"},
+            {"t": "wh", "u": "kasa://user:pass@192.168.1.42/toggle"},
+            {"t": "app", "u": "com.aistudio.tapflow.qkznvx"}
+          ]
+        }"""
+        val unsafeReport = com.example.nfc.RoutineSchemaValidator.validate(unsafeActions)
+        assertEquals(com.example.nfc.SchemaValidationStatus.INVALID, unsafeReport.status)
+        assertTrue(unsafeReport.errorCount >= 4)
+
+        // 4. Sensitive-clipboard detector flags custom auth headers and user:pass@ URIs
+        assertTrue(
+            com.example.nfc.RoutineSchemaValidator.containsEmbeddedSecret(
+                """{"v":1,"n":"Webhook","a":[{"t":"wh","u":"https://example.com/hook","h":"Authorization: Bearer secret123"}]}"""
+            )
+        )
+        assertFalse(
+            com.example.nfc.RoutineSchemaValidator.containsEmbeddedSecret(
+                """{"v":1,"n":"Safe","a":[{"t":"wh","u":"ha://call/light/toggle?entity=light.bed"}]}"""
+            )
+        )
+    }
 }

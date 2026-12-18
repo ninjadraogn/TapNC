@@ -29,12 +29,15 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FactCheck
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Http
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -44,7 +47,6 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -82,6 +84,8 @@ import com.example.automation.TagBehaviorMode
 import com.example.data.ActionType
 import com.example.data.RoutineActionData
 import com.example.nfc.NfcTagProfile
+import com.example.nfc.RoutineSchemaValidator
+import com.example.nfc.SchemaValidationStatus
 import com.example.nfc.TagCompatibilityMode
 import com.example.nfc.TagLockMode
 import com.example.ui.WriterDraftState
@@ -116,6 +120,7 @@ fun WriteTagScreen(
     onUpdatePasswords: (newPwd: String?, unlockPwd: String?) -> Unit,
     onGenerateWithAi: (String) -> Unit,
     onOptimizeLowLatency: () -> Unit,
+    onOpenSchemaValidator: (String) -> Unit = {},
     onSaveRoutineToCloud: () -> Unit,
     onArmWriteToTag: () -> Unit,
     onArmBatchClone: () -> Unit
@@ -436,16 +441,106 @@ fun WriteTagScreen(
             }
         }
 
-        // 3. Sleek Segmented Mode Switcher: Visual Builder vs JSON Code
+        // 3. Sleek Segmented Mode Switcher: Visual Builder vs JSON Code + Live Schema Validator Strip
         item {
-            SegmentedPillRow(
-                items = listOf(false, true),
-                selected = state.rawJsonMode,
-                onSelect = onSetRawMode,
-                label = { isRaw -> if (isRaw) "JSON Code" else "Visual Builder" },
-                icon = { isRaw -> if (isRaw) Icons.Rounded.Code else Icons.Rounded.Tune },
-                testTagPrefix = "writer_mode"
-            )
+            val activeJsonForSchema = if (state.rawJsonMode) state.rawJsonText else state.validation.minifiedJson
+            val quickSchema = remember(activeJsonForSchema, state.targetTagProfile, state.includeAar) {
+                RoutineSchemaValidator.validate(
+                    rawJson = activeJsonForSchema,
+                    targetTagProfile = state.targetTagProfile,
+                    includeAar = state.includeAar
+                )
+            }
+            val (schemaTint, schemaIcon, schemaHeadline) = when (quickSchema.status) {
+                SchemaValidationStatus.VALID -> Triple(
+                    MaterialTheme.colorScheme.secondary,
+                    Icons.Rounded.CheckCircle,
+                    "Schema Valid • ${quickSchema.detectedPlatforms.take(2).joinToString(", ").ifBlank { "TapNC v1" }}"
+                )
+                SchemaValidationStatus.VALID_WITH_WARNINGS -> Triple(
+                    MaterialTheme.colorScheme.tertiary,
+                    Icons.Rounded.WarningAmber,
+                    "${quickSchema.warningCount} Schema Warning${if (quickSchema.warningCount == 1) "" else "s"}"
+                )
+                SchemaValidationStatus.INVALID -> Triple(
+                    MaterialTheme.colorScheme.error,
+                    Icons.Rounded.ErrorOutline,
+                    "${quickSchema.errorCount} Schema Error${if (quickSchema.errorCount == 1) "" else "s"}"
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SegmentedPillRow(
+                    items = listOf(false, true),
+                    selected = state.rawJsonMode,
+                    onSelect = onSetRawMode,
+                    label = { isRaw -> if (isRaw) "JSON Code" else "Visual Builder" },
+                    icon = { isRaw -> if (isRaw) Icons.Rounded.Code else Icons.Rounded.Tune },
+                    testTagPrefix = "writer_mode"
+                )
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, schemaTint.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable { onOpenSchemaValidator(activeJsonForSchema) }
+                        .testTag("studio_open_schema_validator_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = schemaIcon,
+                                contentDescription = null,
+                                tint = schemaTint,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
+                                Text(
+                                    text = schemaHeadline,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Inspect Google Home, webhook & smart-platform spec checks",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Rounded.FactCheck,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Validate",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // 4. Clean Tag Identity Card
@@ -762,12 +857,30 @@ fun WriteTagScreen(
         } else {
             item {
                 ConsoleCard {
-                    Text(
-                        text = "Custom Tag JSON",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Custom Tag JSON",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        TextButton(
+                            onClick = { onOpenSchemaValidator(state.rawJsonText) },
+                            modifier = Modifier.testTag("raw_json_open_schema_validator_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FactCheck,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Check Schema")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     OutlinedTextField(
                         value = state.rawJsonText,
                         onValueChange = onUpdateRawJson,
