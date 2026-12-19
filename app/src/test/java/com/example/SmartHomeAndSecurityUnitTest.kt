@@ -3,6 +3,7 @@ package com.example
 import com.example.ai.AiProviderConfigStore
 import com.example.automation.EspHomeDomain
 import com.example.automation.EspHomeLanController
+import com.example.automation.KasaLanController
 import com.example.automation.LightActionVariant
 import com.example.automation.PhoneUtilityPreset
 import com.example.automation.RokuActionPreset
@@ -18,6 +19,7 @@ import com.example.nfc.NfcTagProfile
 import com.example.nfc.Ntag215PayloadCodec
 import com.example.nfc.Ntag21xConfigPages
 import com.example.nfc.RoutineSchemaValidator
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -369,5 +371,20 @@ class SmartHomeAndSecurityUnitTest {
         assertFalse(RoutineExecutor.isAllowedExternalUriScheme("googlehome://user:pass@routines"))
         assertFalse(RoutineExecutor.isAllowedExternalUriScheme("googlehome://routines\r\nHost: evil"))
         assertFalse(RoutineExecutor.isAllowedExternalUriScheme("intent://scan/#Intent;end"))
+    }
+
+    @Test
+    fun kasaLanControllerBlocksEmbeddedCredentialsPublicIpsAndRoundTripsXorCipher() = runBlocking {
+        val sampleJson = """{"system":{"get_sysinfo":{}}}"""
+        val encrypted = KasaLanController.encryptPayload(sampleJson)
+        assertEquals(sampleJson, KasaLanController.decryptPayload(encrypted))
+
+        val credRes = KasaLanController.executeKasaUri("kasa://admin:pass@192.168.1.42/toggle")
+        assertFalse(credRes.succeeded)
+        assertTrue(credRes.message.contains("credentials", ignoreCase = true))
+
+        val publicRes = KasaLanController.executeKasaUri("kasa://8.8.8.8/toggle")
+        assertFalse(publicRes.succeeded)
+        assertTrue(publicRes.message.contains("private", ignoreCase = true))
     }
 }

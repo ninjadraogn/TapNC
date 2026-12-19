@@ -29,11 +29,13 @@ import com.example.firebase.FirebaseAvailability
 import com.example.firebase.configureAppCheck
 import com.example.nfc.Ntag215Manager
 import com.example.nfc.Ntag215OperationResult
+import com.example.nfc.Ntag215PayloadCodec
 import com.example.nfc.ParsedRoutinePayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Calendar
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Invisible, zero-animation NFC trampoline Activity that handles external NDEF_DISCOVERED
@@ -76,6 +78,17 @@ class NfcTapTrampolineActivity : ComponentActivity() {
             return
         }
 
+        val rawUid = Ntag215PayloadCodec.formatUidHex(tag.id)
+        if (rawUid.isNotBlank()) {
+            val now = System.currentTimeMillis()
+            val lastDone = lastBackgroundTapFinishedAtMs[rawUid] ?: 0L
+            if (now - lastDone < 900L || !activeBackgroundTagUids.add(rawUid)) {
+                DebugLogStore.d(LogCategory.NFC, "Ignored overlapping background tap for $rawUid")
+                finishSilently()
+                return
+            }
+        }
+
         DebugLogStore.i(
             LogCategory.NFC,
             "Background NFC trampoline received tag (${incomingIntent.action})",
@@ -83,6 +96,7 @@ class NfcTapTrampolineActivity : ComponentActivity() {
         )
 
         lifecycleScope.launch {
+            try {
             val appCtx = applicationContext
             val prefs = TagRuntimePrefs(appCtx)
             val signedInUser = FirebaseAvailability.currentUserOrNull()
@@ -209,7 +223,18 @@ class NfcTapTrampolineActivity : ComponentActivity() {
                 repository = repository
             )
             finishSilently()
+            } finally {
+                if (rawUid.isNotBlank()) {
+                    activeBackgroundTagUids.remove(rawUid)
+                    lastBackgroundTapFinishedAtMs[rawUid] = System.currentTimeMillis()
+                }
+            }
         }
+    }
+
+    companion object {
+        private val activeBackgroundTagUids = ConcurrentHashMap.newKeySet<String>()
+        private val lastBackgroundTapFinishedAtMs = ConcurrentHashMap<String, Long>()
     }
 
     private data class BackgroundPlan(

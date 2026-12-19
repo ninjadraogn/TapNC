@@ -148,6 +148,14 @@ object KasaLanController {
             return@withContext KasaCommandResult(false, "Invalid kasa:// URI: ${e.message}")
         }
 
+        if (!parsed.rawUserInfo.isNullOrEmpty()) {
+            DebugLogStore.security("Blocked Kasa URI containing embedded credentials")
+            return@withContext KasaCommandResult(
+                false,
+                "Embedded credentials in kasa:// URI are not allowed."
+            )
+        }
+
         val host = parsed.host?.trim().orEmpty()
         if (host.isEmpty() || !TapoLanController.isPrivateIpv4(host)) {
             return@withContext KasaCommandResult(
@@ -209,26 +217,75 @@ object KasaLanController {
     }
 
     /**
-     * Sends a single Kasa JSON command over TCP port 9999 first, falling back to UDP port 9999.
+     * Sends a single Kasa JSON command over TCP port 9999 with automatic wake-up retry for
+     * sleeping Wi-Fi bulbs (such as KL125/KL110 in DTIM power-save mode), falling back to a
+     * dual-packet UDP query if TCP fails.
      */
     private fun sendCommand(host: String, port: Int, jsonCommand: String): String {
         val encrypted = encryptPayload(jsonCommand)
-        return try {
-            sendTcpCommand(host, port, encrypted)
-        } catch (tcpErr: Exception) {
-            DebugLogStore.d(LogCategory.EXECUTOR, "Kasa TCP 9999 fallback to UDP for $host", tcpErr.message)
+        val firstTcpErr = try {
+            return sendTcpCommand(host, port, encrypted, connectTimeoutMs = 1500, readTimeoutMs = 2000)
+        } catch (err: Exception) {
+            err
+        }
+
+        // Sleeping Kasa bulbs frequently drop the first TCP SYN while waking from Wi-Fi power-save.
+        // Send a lightweight UDP wake-up nudge and retry TCP immediately before giving up on TCP.
+        if (firstTcpErr is SocketTimeoutException) {
+            DebugLogStore.d(
+                LogCategory.EXECUTOR,
+                "Kasa TCP 9999 initial timeout for $host — waking bulb and retrying TCP",
+                firstTcpErr.message
+            )
+            sendUdpWakePulse(host, port)
             try {
-                sendUdpCommand(host, port, encrypted)
-            } catch (_: Exception) {
-                throw tcpErr
+                return sendTcpCommand(host, port, encrypted, connectTimeoutMs = 2200, readTimeoutMs = 2500)
+            } catch (retryErr: Exception) {
+                DebugLogStore.d(
+                    LogCategory.EXECUTOR,
+                    "Kasa TCP 9999 retry failed for $host — falling back to UDP",
+                    retryErr.message
+                )
+                return try {
+                    sendUdpCommand(host, port, encrypted)
+                } catch (udpErr: Exception) {
+                    DebugLogStore.d(LogCategory.EXECUTOR, "Kasa UDP 9999 fallback also failed for $host", udpErr.message)
+                    throw retryErr
+                }
             }
+        }
+
+        DebugLogStore.d(LogCategory.EXECUTOR, "Kasa TCP 9999 fallback to UDP for $host", firstTcpErr.message)
+        return try {
+            sendUdpCommand(host, port, encrypted)
+        } catch (udpErr: Exception) {
+            DebugLogStore.d(LogCategory.EXECUTOR, "Kasa UDP 9999 fallback also failed for $host", udpErr.message)
+            throw firstTcpErr
         }
     }
 
-    private fun sendTcpCommand(host: String, port: Int, encryptedPayload: ByteArray): String {
+    private fun sendUdpWakePulse(host: String, port: Int) {
+        try {
+            val probe = encryptPayload(CMD_GET_SYSINFO)
+            DatagramSocket().use { socket ->
+                val addr = InetAddress.getByName(host)
+                socket.send(DatagramPacket(probe, probe.size, addr, port))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendTcpCommand(
+        host: String,
+        port: Int,
+        encryptedPayload: ByteArray,
+        connectTimeoutMs: Int = 2000,
+        readTimeoutMs: Int = 2500
+    ): String {
         Socket().use { socket ->
-            socket.connect(InetSocketAddress(host, port), 3000)
-            socket.soTimeout = 3000
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
+            socket.soTimeout = readTimeoutMs
             val out = DataOutputStream(socket.getOutputStream())
             out.writeInt(encryptedPayload.size) // 4-byte big-endian length header
             out.write(encryptedPayload)
@@ -247,15 +304,22 @@ object KasaLanController {
 
     private fun sendUdpCommand(host: String, port: Int, encryptedPayload: ByteArray): String {
         DatagramSocket().use { socket ->
-            socket.soTimeout = 2500
+            socket.soTimeout = 1000
             val addr = InetAddress.getByName(host)
             val sendPkt = DatagramPacket(encryptedPayload, encryptedPayload.size, addr, port)
-            socket.send(sendPkt)
-
             val recvBuf = ByteArray(4096)
-            val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
-            socket.receive(recvPkt)
-            return decryptPayload(recvPkt.data, recvPkt.length)
+            var lastTimeout: SocketTimeoutException? = null
+            repeat(2) {
+                socket.send(sendPkt)
+                val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
+                try {
+                    socket.receive(recvPkt)
+                    return decryptPayload(recvPkt.data, recvPkt.length)
+                } catch (e: SocketTimeoutException) {
+                    lastTimeout = e
+                }
+            }
+            throw lastTimeout ?: SocketTimeoutException("Timed out waiting for Kasa UDP reply from $host")
         }
     }
 

@@ -231,6 +231,8 @@ class TapFlowViewModel(
     val isDiagnosing: StateFlow<Boolean> = _isDiagnosing.asStateFlow()
 
     private var lastExecutedPlan: LastExecutedPlan? = null
+    private val activeTapUids = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val lastTapFinishedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     data class PendingTagTrustPrompt(
         val tagUid: String,
@@ -1130,97 +1132,117 @@ class TapFlowViewModel(
 
                 NfcArmedMode.Idle -> {
                     // Seamless Tap-to-Trigger Automation Mode with Toggle, Time-of-Day, and Silent Execution!
-                    val inspectResult = withContext(Dispatchers.IO) {
-                        Ntag215Manager.inspectTag(
-                            tag = tag,
-                            includeMemoryDump = false,
-                            preReadMessage = preReadMessage
-                        )
-                    }
-                    if (inspectResult is Ntag215OperationResult.InspectSuccess) {
-                        val inspection = inspectResult.inspection
-                        _latestInspection.value = inspection
-                        val parsed = inspection.parsedPayload
-                        val rawPayload = inspection.decodedJson.orEmpty()
-                        val silent = _silentTapMode.value
-
-                        // Security: when tapped from outside the app, verify unrecognized/modified
-                        // stickers before running if not pinned locally or in the user's catalog.
-                        if (fromExternalLaunch && parsed != null && rawPayload.isNotBlank()) {
-                            val hasSmartRule = runtimePrefs.getSmartRule(inspection.tagUid)
-                                ?.let { it.mode != TagBehaviorMode.STANDARD } == true
-                            val isPinned = runtimePrefs.isGuestTagTrusted(inspection.tagUid, rawPayload)
-                            val syncedTags = (tagsState.value as? CloudListState.Success)?.items.orEmpty()
-                            val expectedBytes = TagRuntimePrefs.sha256Hex(rawPayload.trim())
-                                .toByteArray(java.nio.charset.StandardCharsets.US_ASCII)
-                            val inCatalog = syncedTags.any { doc ->
-                                doc.tagUid.equals(inspection.tagUid, ignoreCase = true) &&
-                                    java.security.MessageDigest.isEqual(
-                                        TagRuntimePrefs.sha256Hex(doc.payloadJson.trim())
-                                            .toByteArray(java.nio.charset.StandardCharsets.US_ASCII),
-                                        expectedBytes
-                                    )
-                            }
-                            if (inCatalog && !isPinned) {
-                                runtimePrefs.trustGuestTag(inspection.tagUid, rawPayload)
-                            }
-                            if (!hasSmartRule && !isPinned && !inCatalog) {
-                                _pendingTagTrust.value = PendingTagTrustPrompt(
-                                    tagUid = inspection.tagUid,
-                                    rawPayload = rawPayload,
-                                    routineName = parsed.routineName,
-                                    routineId = parsed.routineId,
-                                    actionsToPreview = parsed.actions + parsed.secondaryActions,
-                                    actionsToRun = parsed.actions.ifEmpty { parsed.secondaryActions },
-                                    fromExternalLaunch = true
-                                )
-                                return@launch
-                            }
+                    val rawUid = Ntag215PayloadCodec.formatUidHex(tag.id)
+                    if (rawUid.isNotBlank()) {
+                        val now = System.currentTimeMillis()
+                        val lastDone = lastTapFinishedAtMs[rawUid] ?: 0L
+                        if (now - lastDone < 900L) {
+                            DebugLogStore.d(LogCategory.NFC, "Ignored bounce tap for $rawUid (${now - lastDone}ms after completion)")
+                            return@launch
                         }
-
-                        val resolved = resolveTapExecutionPlan(
-                            tagUid = inspection.tagUid,
-                            parsed = parsed
-                        )
-
-                        if (resolved != null) {
-                            repository.recordTagTapped(inspection.tagUid)
-                            val report = runActionsAndLog(
-                                routineName = resolved.routineName,
-                                actions = resolved.actions,
-                                routineId = resolved.routineId,
-                                tagUid = inspection.tagUid,
-                                source = TriggerSource.NFC_TAP,
-                                showModalReport = !silent
+                        if (!activeTapUids.add(rawUid)) {
+                            DebugLogStore.d(LogCategory.NFC, "Ignored overlapping tap for $rawUid while routine is still running")
+                            return@launch
+                        }
+                    }
+                    try {
+                        val inspectResult = withContext(Dispatchers.IO) {
+                            Ntag215Manager.inspectTag(
+                                tag = tag,
+                                includeMemoryDump = false,
+                                preReadMessage = preReadMessage
                             )
-                            val ok = report.status != ExecutionStatus.FAILED
-                            vibrateTapFeedback(if (ok) HapticPattern.SUCCESS else HapticPattern.FAILURE)
-                            if (silent) {
-                                val toastText = "TapNC • ${report.routineName}: ${report.summary}"
-                                withContext(Dispatchers.Main) {
-                                    Toast.makeText(appContext, toastText, Toast.LENGTH_SHORT).show()
+                        }
+                        if (inspectResult is Ntag215OperationResult.InspectSuccess) {
+                            val inspection = inspectResult.inspection
+                            _latestInspection.value = inspection
+                            val parsed = inspection.parsedPayload
+                            val rawPayload = inspection.decodedJson.orEmpty()
+                            val silent = _silentTapMode.value
+
+                            // Security: when tapped from outside the app, verify unrecognized/modified
+                            // stickers before running if not pinned locally or in the user's catalog.
+                            if (fromExternalLaunch && parsed != null && rawPayload.isNotBlank()) {
+                                val hasSmartRule = runtimePrefs.getSmartRule(inspection.tagUid)
+                                    ?.let { it.mode != TagBehaviorMode.STANDARD } == true
+                                val isPinned = runtimePrefs.isGuestTagTrusted(inspection.tagUid, rawPayload)
+                                val syncedTags = (tagsState.value as? CloudListState.Success)?.items.orEmpty()
+                                val expectedBytes = TagRuntimePrefs.sha256Hex(rawPayload.trim())
+                                    .toByteArray(java.nio.charset.StandardCharsets.US_ASCII)
+                                val inCatalog = syncedTags.any { doc ->
+                                    doc.tagUid.equals(inspection.tagUid, ignoreCase = true) &&
+                                        java.security.MessageDigest.isEqual(
+                                            TagRuntimePrefs.sha256Hex(doc.payloadJson.trim())
+                                                .toByteArray(java.nio.charset.StandardCharsets.US_ASCII),
+                                            expectedBytes
+                                        )
                                 }
-                                if (fromExternalLaunch) {
-                                    withContext(Dispatchers.Main) { onSilentComplete() }
+                                if (inCatalog && !isPinned) {
+                                    runtimePrefs.trustGuestTag(inspection.tagUid, rawPayload)
+                                }
+                                if (!hasSmartRule && !isPinned && !inCatalog) {
+                                    _pendingTagTrust.value = PendingTagTrustPrompt(
+                                        tagUid = inspection.tagUid,
+                                        rawPayload = rawPayload,
+                                        routineName = parsed.routineName,
+                                        routineId = parsed.routineId,
+                                        actionsToPreview = parsed.actions + parsed.secondaryActions,
+                                        actionsToRun = parsed.actions.ifEmpty { parsed.secondaryActions },
+                                        fromExternalLaunch = true
+                                    )
+                                    return@launch
+                                }
+                            }
+
+                            val resolved = resolveTapExecutionPlan(
+                                tagUid = inspection.tagUid,
+                                parsed = parsed
+                            )
+
+                            if (resolved != null) {
+                                repository.recordTagTapped(inspection.tagUid)
+                                val report = runActionsAndLog(
+                                    routineName = resolved.routineName,
+                                    actions = resolved.actions,
+                                    routineId = resolved.routineId,
+                                    tagUid = inspection.tagUid,
+                                    source = TriggerSource.NFC_TAP,
+                                    showModalReport = !silent
+                                )
+                                val ok = report.status != ExecutionStatus.FAILED
+                                vibrateTapFeedback(if (ok) HapticPattern.SUCCESS else HapticPattern.FAILURE)
+                                if (silent) {
+                                    val toastText = "TapNC • ${report.routineName}: ${report.summary}"
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(appContext, toastText, Toast.LENGTH_SHORT).show()
+                                    }
+                                    if (fromExternalLaunch) {
+                                        withContext(Dispatchers.Main) { onSilentComplete() }
+                                    }
+                                }
+                            } else {
+                                if (silent) {
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            appContext,
+                                            "TapNC • Scanned ${inspection.chipType} (no routine payload)",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                } else {
+                                    _lastNfcResult.value = inspectResult
+                                    _snackbarMessage.value = "Inspected ${inspection.chipType} (${inspection.tagUid}) — no TapNC JSON payload found."
                                 }
                             }
                         } else {
-                            if (silent) {
-                                withContext(Dispatchers.Main) {
-                                    Toast.makeText(
-                                        appContext,
-                                        "TapNC • Scanned ${inspection.chipType} (no routine payload)",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            } else {
-                                _lastNfcResult.value = inspectResult
-                                _snackbarMessage.value = "Inspected ${inspection.chipType} (${inspection.tagUid}) — no TapNC JSON payload found."
-                            }
+                            vibrateTapFeedback(HapticPattern.FAILURE)
+                            _lastNfcResult.value = inspectResult
                         }
-                    } else {
-                        vibrateTapFeedback(HapticPattern.FAILURE)
-                        _lastNfcResult.value = inspectResult
+                    } finally {
+                        if (rawUid.isNotBlank()) {
+                            activeTapUids.remove(rawUid)
+                            lastTapFinishedAtMs[rawUid] = System.currentTimeMillis()
+                        }
                     }
                 }
             }
