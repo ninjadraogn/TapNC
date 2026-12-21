@@ -121,6 +121,16 @@ The compiled APK will be generated at `app/build/outputs/apk/debug/app-debug.apk
 
 ---
 
+## AI Disclosure
+
+- **Built with AI**: TapNC was built with AI-assisted development—including its architecture, Kotlin/Jetpack Compose UI, NFC & smart-home integrations, unit tests, security reviews, and documentation—guided, reviewed, and tested on-device by the repository maintainer.
+- **Optional In-App AI**: TapNC includes an optional routine assistant that is **not required** to use the app. You can set AI to **Off**, use a self-hosted local model (**Ollama / LM Studio**), or connect your own API provider. User-supplied API keys are encrypted on-device in Android Keystore and are never committed to this repository.
+
+## Contributors
+
+- **Project Maintainer** — Product direction, feature design, hardware/NFC testing, and final review.
+- **Gemini (Google AI Studio)** — AI development contributor (code generation, architecture, security auditing, testing, and documentation).
+
 ## Contributing
 
 Contributions, bug reports, and new smart-home device presets are very welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before opening a pull request.

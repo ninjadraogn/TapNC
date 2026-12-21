@@ -29,6 +29,12 @@ Please use the **Bug Report** issue template and include:
 - Smart device, hub, or platform (if applicable) and NFC chip type (e.g., NTAG213, NTAG215, NTAG216, MIFARE, DESFire)
 - Exported TapNC Diagnostic Log with **Privacy-Safe Export** enabled (masks secrets, LAN IPs, MAC addresses, Tag UIDs, and User IDs)
 
+## AI-Assisted Contributions
+
+AI-assisted pull requests are welcome as long as you:
+- Disclose AI assistance in your pull request description.
+- Review and understand every line of code you submit, verify there are no secrets or personal data included, and run `./gradlew :app:testDebugUnitTest`.
+
 ## Community Standards
 
 By participating in this project, you agree to abide by our [Code of Conduct](CODE_OF_CONDUCT.md).
