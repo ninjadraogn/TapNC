@@ -461,7 +461,12 @@ class RoutineExecutor(private val context: Context) {
         withContext(Dispatchers.IO) {
             val url = action.target.trim()
             if (url.startsWith("kasa://", ignoreCase = true)) {
-                val kasaRes = KasaLanController.executeKasaUri(url)
+                val kasaRes = KasaLanController.executeKasaUri(
+                    rawUri = url,
+                    expectedAliasHint = action.label,
+                    context = context,
+                    tapoCredentials = tapoCredentialStore.loadCredentials()
+                )
                 return@withContext StepExecutionResult(
                     action = action,
                     succeeded = kasaRes.succeeded,

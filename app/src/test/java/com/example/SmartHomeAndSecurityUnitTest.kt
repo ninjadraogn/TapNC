@@ -3,6 +3,7 @@ package com.example
 import com.example.ai.AiProviderConfigStore
 import com.example.automation.EspHomeDomain
 import com.example.automation.EspHomeLanController
+import com.example.automation.KasaDiscoveredDevice
 import com.example.automation.KasaLanController
 import com.example.automation.LightActionVariant
 import com.example.automation.PhoneUtilityPreset
@@ -386,5 +387,78 @@ class SmartHomeAndSecurityUnitTest {
         val publicRes = KasaLanController.executeKasaUri("kasa://8.8.8.8/toggle")
         assertFalse(publicRes.succeeded)
         assertTrue(publicRes.message.contains("private", ignoreCase = true))
+    }
+
+    @Test
+    fun kasaDhcpAutoRecoveryMatchesByDeviceIdAliasAndRejectsPublicIps() {
+        val bedroom = KasaDiscoveredDevice(
+            ip = "192.168.1.88",
+            alias = "bedroom light",
+            model = "KL125(US)",
+            isBulb = true,
+            isOn = true,
+            deviceId = "8012AABBCCDD"
+        )
+        val office = KasaDiscoveredDevice(
+            ip = "192.168.1.89",
+            alias = "office lamp",
+            model = "KL125(US)",
+            isBulb = true,
+            isOn = false,
+            deviceId = "8012EEFF0011"
+        )
+        val maliciousPublic = KasaDiscoveredDevice(
+            ip = "8.8.8.8",
+            alias = "bedroom light",
+            model = "KL125(US)",
+            isBulb = true,
+            isOn = true,
+            deviceId = "8012AABBCCDD"
+        )
+
+        // 1. Hardware deviceId wins even if label changed
+        assertEquals(
+            bedroom,
+            KasaLanController.findBestMatchingDevice(
+                discovered = listOf(office, bedroom),
+                expectedAliasHint = "Nightstand",
+                knownDeviceId = "8012AABBCCDD"
+            )
+        )
+
+        // 2. Alias match strips trailing action words like "toggle"
+        assertEquals(
+            bedroom,
+            KasaLanController.findBestMatchingDevice(
+                discovered = listOf(office, bedroom),
+                expectedAliasHint = "Bedroom Light Toggle"
+            )
+        )
+
+        // 3. Rejects non-private IPs even if alias & deviceId match
+        assertNull(
+            KasaLanController.findBestMatchingDevice(
+                discovered = listOf(maliciousPublic),
+                expectedAliasHint = "bedroom light",
+                knownDeviceId = "8012AABBCCDD"
+            )
+        )
+
+        // 4. Multi-device LAN with unrelated label returns null (never toggles wrong bulb)
+        assertNull(
+            KasaLanController.findBestMatchingDevice(
+                discovered = listOf(office, bedroom),
+                expectedAliasHint = "Kitchen"
+            )
+        )
+
+        // 5. Sole Kasa bulb on Wi-Fi matches when no conflicting deviceId is cached
+        assertEquals(
+            bedroom,
+            KasaLanController.findBestMatchingDevice(
+                discovered = listOf(bedroom),
+                expectedAliasHint = "Bedside"
+            )
+        )
     }
 }

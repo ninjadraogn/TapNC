@@ -1,5 +1,6 @@
 package com.example.automation
 
+import android.content.Context
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +24,8 @@ data class KasaDiscoveredDevice(
     val alias: String,
     val model: String,
     val isBulb: Boolean,
-    val isOn: Boolean?
+    val isOn: Boolean?,
+    val deviceId: String = ""
 )
 
 data class KasaCommandResult(
@@ -41,6 +43,7 @@ object KasaLanController {
     private const val KASA_PORT = 9999
     private const val XOR_INITIAL_KEY = 171 // 0xAB
     private const val CMD_GET_SYSINFO = """{"system":{"get_sysinfo":{}}}"""
+    private const val IP_CACHE_PREFS = "tapnc_kasa_ip_cache"
 
     /**
      * Encrypts plaintext JSON using the TP-Link Kasa autokey XOR cipher (no TCP length header).
@@ -140,8 +143,15 @@ object KasaLanController {
 
     /**
      * Executes a `kasa://<ip>/<off|on|toggle>` command directly against a local TP-Link Kasa device.
+     * Automatically recovers when the router reassigns the bulb's DHCP IP (via local UDP discovery +
+     * on-device IP remap cache) or when newer Kasa firmware moves from port 9999 to KLAP port 80.
      */
-    suspend fun executeKasaUri(rawUri: String): KasaCommandResult = withContext(Dispatchers.IO) {
+    suspend fun executeKasaUri(
+        rawUri: String,
+        expectedAliasHint: String? = null,
+        context: Context? = null,
+        tapoCredentials: TapoCredentials? = null
+    ): KasaCommandResult = withContext(Dispatchers.IO) {
         val parsed = try {
             URI(rawUri.trim())
         } catch (e: Exception) {
@@ -156,8 +166,8 @@ object KasaLanController {
             )
         }
 
-        val host = parsed.host?.trim().orEmpty()
-        if (host.isEmpty() || !TapoLanController.isPrivateIpv4(host)) {
+        val originalHost = parsed.host?.trim().orEmpty()
+        if (originalHost.isEmpty() || !TapoLanController.isPrivateIpv4(originalHost)) {
             return@withContext KasaCommandResult(
                 false,
                 "Kasa target must be a private home Wi-Fi IPv4 address (e.g. kasa://192.168.1.42/toggle)"
@@ -166,54 +176,238 @@ object KasaLanController {
 
         val actionSegment = parsed.path?.trim('/')?.lowercase().orEmpty().ifBlank { "toggle" }
         val port = KASA_PORT
+        val cachedEntry = loadCachedHostMeta(context, originalHost)
 
-        try {
-            // Step 1: Query sysinfo to detect bulb vs plug and current on/off state
-            val sysInfoRaw = sendCommand(host, port, CMD_GET_SYSINFO)
-            val device = parseSysInfoDevice(host, sysInfoRaw)
-            val isBulb = device?.isBulb ?: true
-            val currentOn = device?.isOn
-            val displayName = device?.alias?.ifBlank { host } ?: host
-
-            val desiredOn: Boolean = when (actionSegment) {
-                "on", "1", "true" -> true
-                "off", "0", "false" -> false
-                "toggle" -> !(currentOn ?: true)
-                else -> !(currentOn ?: true)
+        // 1. Try cached remapped IP first (if router previously changed this bulb's DHCP IP)
+        val cachedRemapIp = cachedEntry?.remappedIp?.takeIf {
+            it != originalHost && TapoLanController.isPrivateIpv4(it)
+        }
+        if (cachedRemapIp != null) {
+            val remappedAttempt = runCatching {
+                executeDirectKasaCommand(cachedRemapIp, port, actionSegment)
             }
-
-            val onOffInt = if (desiredOn) 1 else 0
-            val cmdJson = if (isBulb) {
-                """{"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{"on_off":$onOffInt,"transition_period":250}}}"""
-            } else {
-                """{"system":{"set_relay_state":{"state":$onOffInt}}}"""
+            val remappedResult = remappedAttempt.getOrNull()
+            if (remappedResult != null && remappedResult.result.succeeded) {
+                saveCachedHostMeta(context, originalHost, cachedRemapIp, remappedResult.device)
+                return@withContext remappedResult.result
             }
+        }
 
-            val respRaw = sendCommand(host, port, cmdJson)
-            val errCode = extractErrorCode(respRaw)
-            if (errCode != 0) {
-                return@withContext KasaCommandResult(
-                    succeeded = false,
-                    message = "Kasa '$displayName' returned error code $errCode"
+        // 2. Try the original IP written on the NFC tag
+        val primaryError = try {
+            val direct = executeDirectKasaCommand(originalHost, port, actionSegment)
+            if (direct.result.succeeded) {
+                saveCachedHostMeta(context, originalHost, originalHost, direct.device)
+            }
+            return@withContext direct.result
+        } catch (e: Exception) {
+            e
+        }
+
+        // 3. Auto-recovery: scan local Wi-Fi UDP 9999 for DHCP IP change so physical NFC stickers keep working!
+        val isConnRefused = primaryError.message?.contains("ECONNREFUSED", ignoreCase = true) == true
+        val discovered = runCatching { discoverDevices(timeoutMs = 1500L) }.getOrDefault(emptyList())
+        val matched = findBestMatchingDevice(
+            discovered = discovered,
+            expectedAliasHint = expectedAliasHint,
+            knownAlias = cachedEntry?.alias,
+            knownDeviceId = cachedEntry?.deviceId
+        )
+
+        if (matched != null && matched.ip != originalHost && TapoLanController.isPrivateIpv4(matched.ip)) {
+            DebugLogStore.i(
+                LogCategory.EXECUTOR,
+                "Auto-recovered Kasa DHCP IP change for '${matched.alias}' (${matched.model}) -> ${matched.ip}"
+            )
+            try {
+                val recovered = executeDirectKasaCommand(matched.ip, port, actionSegment)
+                if (recovered.result.succeeded) {
+                    saveCachedHostMeta(context, originalHost, matched.ip, recovered.device ?: matched)
+                    return@withContext KasaCommandResult(
+                        succeeded = true,
+                        message = "${recovered.result.message} (auto-updated IP)"
+                    )
+                }
+                return@withContext recovered.result
+            } catch (retryErr: Exception) {
+                DebugLogStore.w(
+                    LogCategory.EXECUTOR,
+                    "Kasa auto-recovered IP ${matched.ip} failed",
+                    retryErr.message
                 )
             }
+        }
 
-            val stateWord = if (desiredOn) "ON" else "OFF"
-            val modelSuffix = device?.model?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
-            KasaCommandResult(
+        // 4. If port 9999 was actively refused, check whether the bulb upgraded to TP-Link KLAP (port 80)
+        if (isConnRefused) {
+            if (tapoCredentials != null) {
+                DebugLogStore.i(LogCategory.EXECUTOR, "Trying TP-Link KLAP fallback on $originalHost after port 9999 refusal")
+                val klapRes = TapoLanController.executeTapoUri("tapo://$originalHost/$actionSegment", tapoCredentials)
+                if (klapRes.succeeded) {
+                    return@withContext KasaCommandResult(true, "${klapRes.message} (KLAP fallback)")
+                }
+            } else {
+                val klapDevices = runCatching { TapoLanController.discoverDevices(timeoutMs = 1100L) }.getOrDefault(emptyList())
+                if (klapDevices.any { it.ip == originalHost }) {
+                    DebugLogStore.w(LogCategory.EXECUTOR, "Detected KLAP firmware on $originalHost (port 9999 closed)")
+                    return@withContext KasaCommandResult(
+                        false,
+                        "Kasa device at $originalHost uses newer KLAP firmware (port 9999 closed). Open Device Presets → TP-Link Tapo/Kasa KLAP to unlock with your TP-Link account."
+                    )
+                }
+            }
+        }
+
+        DebugLogStore.e(LogCategory.EXECUTOR, "Kasa LAN command failed for $originalHost", throwable = primaryError)
+        val hint = when {
+            discovered.isNotEmpty() -> {
+                val names = discovered.take(3).joinToString { it.alias }
+                "Kasa bulb at $originalHost didn't match ($names found on Wi-Fi) — open Device Presets → Scan Wi-Fi to re-select it."
+            }
+            primaryError is SocketTimeoutException ->
+                "Timed out reaching Kasa bulb at $originalHost — verify your phone is on the same Wi-Fi and the bulb has power."
+            isConnRefused ->
+                "Connection refused by $originalHost:9999 (0 Kasa bulbs replied on Wi-Fi) — the bulb's IP may have changed, it may be powered off at the switch, or your phone may be on another Wi-Fi/VPN."
+            else -> "Kasa LAN error ($originalHost): ${primaryError.localizedMessage ?: primaryError::class.java.simpleName}"
+        }
+        KasaCommandResult(false, hint)
+    }
+
+    private data class DirectKasaExecution(
+        val result: KasaCommandResult,
+        val device: KasaDiscoveredDevice?
+    )
+
+    private fun executeDirectKasaCommand(
+        host: String,
+        port: Int,
+        actionSegment: String
+    ): DirectKasaExecution {
+        val sysInfoRaw = sendCommand(host, port, CMD_GET_SYSINFO)
+        val device = parseSysInfoDevice(host, sysInfoRaw)
+        val isBulb = device?.isBulb ?: true
+        val currentOn = device?.isOn
+        val displayName = device?.alias?.ifBlank { host } ?: host
+
+        val desiredOn: Boolean = when (actionSegment) {
+            "on", "1", "true" -> true
+            "off", "0", "false" -> false
+            "toggle" -> !(currentOn ?: true)
+            else -> !(currentOn ?: true)
+        }
+
+        val onOffInt = if (desiredOn) 1 else 0
+        val cmdJson = if (isBulb) {
+            """{"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{"on_off":$onOffInt,"transition_period":250}}}"""
+        } else {
+            """{"system":{"set_relay_state":{"state":$onOffInt}}}"""
+        }
+
+        val respRaw = sendCommand(host, port, cmdJson)
+        val errCode = extractErrorCode(respRaw)
+        if (errCode != 0) {
+            return DirectKasaExecution(
+                result = KasaCommandResult(
+                    succeeded = false,
+                    message = "Kasa '$displayName' returned error code $errCode"
+                ),
+                device = device
+            )
+        }
+
+        val stateWord = if (desiredOn) "ON" else "OFF"
+        val modelSuffix = device?.model?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+        return DirectKasaExecution(
+            result = KasaCommandResult(
                 succeeded = true,
                 message = "Turned $stateWord '$displayName'$modelSuffix via local Wi-Fi"
-            )
-        } catch (e: Exception) {
-            DebugLogStore.e(LogCategory.EXECUTOR, "Kasa LAN command failed for $host", throwable = e)
-            val hint = when {
-                e is SocketTimeoutException -> "Timed out reaching Kasa bulb at $host — verify your phone is on the same Wi-Fi and the bulb has power."
-                e.message?.contains("ECONNREFUSED", ignoreCase = true) == true ->
-                    "Connection refused by $host:9999 — confirm the bulb's IP in Device Presets (Scan Wi-Fi) or check if it uses newer KLAP firmware."
-                else -> "Kasa LAN error ($host): ${e.localizedMessage ?: e::class.java.simpleName}"
-            }
-            KasaCommandResult(false, hint)
+            ),
+            device = device
+        )
+    }
+
+    private data class CachedKasaHostMeta(
+        val remappedIp: String?,
+        val alias: String?,
+        val deviceId: String?
+    )
+
+    private fun loadCachedHostMeta(context: Context?, originalHost: String): CachedKasaHostMeta? {
+        val appCtx = context?.applicationContext ?: return null
+        val prefs = appCtx.getSharedPreferences(IP_CACHE_PREFS, Context.MODE_PRIVATE)
+        val remapped = prefs.getString("ip:$originalHost", null)?.trim()?.ifBlank { null }
+        val alias = prefs.getString("alias:$originalHost", null)?.trim()?.ifBlank { null }
+        val devId = prefs.getString("devId:$originalHost", null)?.trim()?.ifBlank { null }
+        if (remapped == null && alias == null && devId == null) return null
+        return CachedKasaHostMeta(remapped, alias, devId)
+    }
+
+    private fun saveCachedHostMeta(
+        context: Context?,
+        originalHost: String,
+        resolvedIp: String,
+        device: KasaDiscoveredDevice?
+    ) {
+        val appCtx = context?.applicationContext ?: return
+        if (!TapoLanController.isPrivateIpv4(resolvedIp)) return
+        val prefs = appCtx.getSharedPreferences(IP_CACHE_PREFS, Context.MODE_PRIVATE)
+        prefs.edit().apply {
+            putString("ip:$originalHost", resolvedIp)
+            device?.alias?.takeIf { it.isNotBlank() }?.let { putString("alias:$originalHost", it) }
+            device?.deviceId?.takeIf { it.isNotBlank() }?.let { putString("devId:$originalHost", it) }
+        }.apply()
+    }
+
+    /**
+     * Pure matcher that locates a Kasa device after a router DHCP IP change without risking
+     * toggling an unrelated bulb when multiple Kasa devices exist on the LAN.
+     */
+    internal fun findBestMatchingDevice(
+        discovered: List<KasaDiscoveredDevice>,
+        expectedAliasHint: String?,
+        knownAlias: String? = null,
+        knownDeviceId: String? = null
+    ): KasaDiscoveredDevice? {
+        if (discovered.isEmpty()) return null
+        val validPrivate = discovered.filter { TapoLanController.isPrivateIpv4(it.ip) }
+        if (validPrivate.isEmpty()) return null
+
+        // 1. Exact hardware deviceId match (strongest identity)
+        if (!knownDeviceId.isNullOrBlank()) {
+            validPrivate.firstOrNull { it.deviceId.equals(knownDeviceId.trim(), ignoreCase = true) }?.let { return it }
         }
+
+        // 2. Exact normalized alias match (strips trailing "on" / "off" / "toggle")
+        val candidateNames = listOfNotNull(knownAlias, expectedAliasHint)
+            .map { normalizeAliasForMatch(it) }
+            .filter { it.isNotBlank() }
+        for (targetName in candidateNames) {
+            validPrivate.firstOrNull { normalizeAliasForMatch(it.alias) == targetName }?.let { return it }
+        }
+
+        // 3. Unique substring match when action label includes extra words (e.g. "Kasa Bedroom Light")
+        for (targetName in candidateNames) {
+            val partial = validPrivate.filter { dev ->
+                val normAlias = normalizeAliasForMatch(dev.alias)
+                normAlias.isNotBlank() && (normAlias.contains(targetName) || targetName.contains(normAlias))
+            }
+            if (partial.size == 1) return partial.first()
+        }
+
+        // 4. Single-device LAN fallback (when user only has 1 Kasa device on Wi-Fi and no conflicting deviceId)
+        if (validPrivate.size == 1 && knownDeviceId.isNullOrBlank()) {
+            return validPrivate.first()
+        }
+        return null
+    }
+
+    private fun normalizeAliasForMatch(raw: String): String {
+        return raw.trim()
+            .lowercase()
+            .replace(Regex("\\s*\\((toggle|on|off|kasa|tapo)\\)$"), "")
+            .replace(Regex("\\s+(toggle|on|off)$"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
     }
 
     /**
@@ -344,12 +538,14 @@ object KasaLanController {
                 null
             }
 
+            val deviceId = sysinfo.optString("deviceId").trim()
             KasaDiscoveredDevice(
                 ip = ip,
                 alias = alias,
                 model = model,
                 isBulb = isBulb,
-                isOn = isOn
+                isOn = isOn,
+                deviceId = deviceId
             )
         } catch (_: Exception) {
             null
