@@ -209,6 +209,12 @@ object SmartHomePlatformController {
                         parsed.getQueryParameter("percentage")?.toIntOrNull()?.let { pct ->
                             put("percentage", pct.coerceIn(0, 100))
                         }
+                        parsed.getQueryParameter("bri")?.toIntOrNull()?.let { bri ->
+                            put("brightness_pct", bri.coerceIn(1, 100))
+                        }
+                        parsed.getQueryParameter("ct")?.toIntOrNull()?.let { ct ->
+                            put("color_temp_kelvin", ct.coerceIn(2500, 6500))
+                        }
                     }.toString()
                     val req = Request.Builder()
                         .url("$baseUrl/api/services/$domain/$service")

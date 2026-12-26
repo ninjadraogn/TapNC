@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">TapNC</string>
+    <string name="widget_scenes_title">TapNC Scenes</string>
+    <string name="widget_open_app">Open</string>
+    <string name="widget_empty_hint">Save a scene in TapNC to run it from here</string>
+    <string name="widget_scenes_description">Run your favorite TapNC smart home scenes in one tap</string>
 </resources>

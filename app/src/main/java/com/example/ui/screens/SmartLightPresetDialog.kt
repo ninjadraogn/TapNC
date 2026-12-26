@@ -37,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -79,6 +80,8 @@ import com.example.automation.SmartLightPlatform
 import com.example.automation.SmartLightPresetBuilder
 import com.example.automation.SmartThingsItem
 import com.example.automation.SonosActionPreset
+import com.example.automation.SonosDeviceItem
+import com.example.automation.SonosLanController
 import com.example.automation.StepExecutionResult
 import com.example.automation.SwitchBotCommandPreset
 import com.example.automation.SwitchBotDeviceItem
@@ -91,10 +94,18 @@ import com.example.ui.components.HelpInfoButton
 import com.example.ui.components.tapFlowInputColors
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+import androidx.compose.runtime.LaunchedEffect
+import com.example.automation.SavedSmartDevice
+import com.example.automation.SavedDevicesStore
 
 @Composable
 fun SmartLightPresetDialog(
     hasExistingRealActions: Boolean = false,
+    savedDevices: List<SavedSmartDevice> = emptyList(),
+    initialDevice: SavedSmartDevice? = null,
+    onDeviceSaved: (name: String, platform: SmartLightPlatform, hostOrEntity: String, model: String) -> Unit = { _, _, _, _ -> },
     onDismiss: () -> Unit,
     onTestAction: suspend (RoutineActionData) -> StepExecutionResult,
     onApplyPreset: (preset: BuiltPresetPair, enableTogglePair: Boolean, appendToExisting: Boolean) -> Unit
@@ -109,6 +120,9 @@ fun SmartLightPresetDialog(
     var platform by remember { mutableStateOf(SmartLightPlatform.TPLINK_KASA) }
     var label by remember { mutableStateOf("Bedroom Light") }
     var variant by remember { mutableStateOf(LightActionVariant.TOGGLE) }
+    var useLightTuning by remember { mutableStateOf(false) }
+    var lightBrightness by remember { mutableStateOf(75) }
+    var lightColorTemp by remember { mutableStateOf(2700) }
     var enableTogglePair by remember { mutableStateOf(true) }
     var appendToExisting by remember { mutableStateOf(hasExistingRealActions) }
 
@@ -207,10 +221,13 @@ fun SmartLightPresetDialog(
     var rokuScanDone by remember { mutableStateOf(false) }
     var discoveredRoku by remember { mutableStateOf<List<RokuDeviceItem>>(emptyList()) }
 
-    // Sonos Speaker (UPnP SOAP local Wi-Fi)
+    // Sonos Speaker (UPnP SOAP local Wi-Fi + SSDP scan)
     var sonosIp by remember { mutableStateOf("") }
     var sonosPreset by remember { mutableStateOf(SonosActionPreset.PLAY) }
     var sonosVolume by remember { mutableStateOf(35) }
+    var scanningSonos by remember { mutableStateOf(false) }
+    var sonosScanDone by remember { mutableStateOf(false) }
+    var discoveredSonos by remember { mutableStateOf<List<SonosDeviceItem>>(emptyList()) }
 
     // SwitchBot Open API v1.1 (Keystore encrypted Token & Secret)
     var sbTokenInput by remember { mutableStateOf("") }
@@ -235,6 +252,64 @@ fun SmartLightPresetDialog(
 
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<StepExecutionResult?>(null) }
+
+    fun applySavedDevice(dev: SavedSmartDevice) {
+        selectedCategory = SmartDeviceCategory.ALL
+        platform = dev.platform
+        label = dev.name
+        testResult = null
+        when (dev.platform) {
+            SmartLightPlatform.TPLINK_KASA -> kasaIp = dev.hostOrEntity
+            SmartLightPlatform.TPLINK_TAPO -> tapoIp = dev.hostOrEntity
+            SmartLightPlatform.ROKU_TV -> rokuIp = dev.hostOrEntity
+            SmartLightPlatform.SONOS -> sonosIp = dev.hostOrEntity
+            SmartLightPlatform.PHILIPS_HUE,
+            SmartLightPlatform.SHELLY,
+            SmartLightPlatform.WLED,
+            SmartLightPlatform.TASMOTA -> deviceIp = dev.hostOrEntity
+            SmartLightPlatform.ESPHOME -> espHomeHost = dev.hostOrEntity
+            SmartLightPlatform.OPENHAB -> openHabHost = dev.hostOrEntity
+            SmartLightPlatform.HOME_ASSISTANT -> {
+                haMode = HomeAssistantMode.REST_ENTITY
+                haEntityId = dev.hostOrEntity
+            }
+            SmartLightPlatform.WAKE_ON_LAN -> wolMacAddress = dev.hostOrEntity
+            SmartLightPlatform.SMARTTHINGS -> stItemId = dev.hostOrEntity
+            SmartLightPlatform.HUBITAT -> hubitatDeviceId = dev.hostOrEntity
+            SmartLightPlatform.SWITCHBOT -> sbDeviceId = dev.hostOrEntity
+            else -> Unit
+        }
+    }
+
+    LaunchedEffect(initialDevice?.id) {
+        if (initialDevice != null) {
+            applySavedDevice(initialDevice)
+        }
+    }
+
+    fun saveCurrentDeviceIfApplicable() {
+        val (hostOrEntity, model) = when (platform) {
+            SmartLightPlatform.TPLINK_KASA -> kasaIp.trim() to discoveredKasa.firstOrNull { it.ip == kasaIp.trim() }?.model.orEmpty()
+            SmartLightPlatform.TPLINK_TAPO -> tapoIp.trim() to discoveredTapo.firstOrNull { it.ip == tapoIp.trim() }?.model.orEmpty()
+            SmartLightPlatform.ROKU_TV -> rokuIp.trim() to discoveredRoku.firstOrNull { it.ip == rokuIp.trim() }?.model.orEmpty()
+            SmartLightPlatform.SONOS -> sonosIp.trim() to discoveredSonos.firstOrNull { it.ip == sonosIp.trim() }?.model.orEmpty()
+            SmartLightPlatform.PHILIPS_HUE,
+            SmartLightPlatform.SHELLY,
+            SmartLightPlatform.WLED,
+            SmartLightPlatform.TASMOTA -> deviceIp.trim() to ""
+            SmartLightPlatform.ESPHOME -> espHomeHost.trim() to espHomeDomain.name
+            SmartLightPlatform.OPENHAB -> openHabHost.trim() to ""
+            SmartLightPlatform.HOME_ASSISTANT -> if (haMode == HomeAssistantMode.REST_ENTITY) haEntityId.trim() to "" else "" to ""
+            SmartLightPlatform.WAKE_ON_LAN -> wolMacAddress.trim() to ""
+            SmartLightPlatform.SMARTTHINGS -> stItemId.trim() to ""
+            SmartLightPlatform.HUBITAT -> hubitatDeviceId.trim() to ""
+            SmartLightPlatform.SWITCHBOT -> sbDeviceId.trim() to ""
+            else -> "" to ""
+        }
+        if (hostOrEntity.isNotBlank() && SavedDevicesStore.isValidDeviceTarget(platform, hostOrEntity)) {
+            onDeviceSaved(label.trim().ifBlank { platform.displayName }, platform, hostOrEntity, model)
+        }
+    }
 
     fun persistCurrentPlatformCredentials() {
         when (platform) {
@@ -285,7 +360,7 @@ fun SmartLightPresetDialog(
     }
 
     val previewPair = remember(
-        platform, label, variant, enableTogglePair,
+        platform, label, variant, useLightTuning, lightBrightness, lightColorTemp, enableTogglePair,
         kasaIp, tapoIp, aqaraUseHomeAssistant,
         iftttEvent, iftttEvent2, iftttKey,
         lifxToken, lifxSelector,
@@ -302,18 +377,24 @@ fun SmartLightPresetDialog(
         espHomeHost, espHomeDomain, espHomeEntity,
         phoneUtilityPreset
     ) {
+        val effBri = if (useLightTuning) lightBrightness else null
+        val effCt = if (useLightTuning) lightColorTemp else null
         when (platform) {
             SmartLightPlatform.TPLINK_KASA -> SmartLightPresetBuilder.buildKasa(
                 label = label,
                 deviceIp = kasaIp,
                 variant = variant,
-                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
+                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE,
+                brightnessPercent = effBri,
+                colorTempKelvin = effCt
             )
             SmartLightPlatform.TPLINK_TAPO -> SmartLightPresetBuilder.buildTapo(
                 label = label,
                 deviceIp = tapoIp,
                 variant = variant,
-                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE
+                includeOppositePair = enableTogglePair && variant != LightActionVariant.TOGGLE,
+                brightnessPercent = effBri,
+                colorTempKelvin = effCt
             )
             SmartLightPlatform.HOME_ASSISTANT -> when (haMode) {
                 HomeAssistantMode.REST_ENTITY -> if (haEntityId.trim().lowercase().startsWith("climate.")) {
@@ -324,11 +405,14 @@ fun SmartLightPresetDialog(
                         temperature = haClimateTemp
                     )
                 } else {
+                    val isLightEntity = haEntityId.trim().lowercase().startsWith("light.")
                     SmartLightPresetBuilder.buildHomeAssistantService(
                         label = label,
                         entityId = haEntityId,
                         variant = variant,
-                        includeOppositePair = enableTogglePair
+                        includeOppositePair = enableTogglePair,
+                        brightnessPercent = if (isLightEntity) effBri else null,
+                        colorTempKelvin = if (isLightEntity) effCt else null
                     )
                 }
                 HomeAssistantMode.TAG_EVENT -> SmartLightPresetBuilder.buildHomeAssistantTagEvent(
@@ -689,6 +773,46 @@ fun SmartLightPresetDialog(
                     }
                 }
 
+                // Quick-Pick strip for previously saved devices
+                if (savedDevices.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "MY SAVED DEVICES (1-TAP FILL)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            savedDevices.take(12).forEach { saved ->
+                                val isSelected = platform == saved.platform && (
+                                    kasaIp == saved.hostOrEntity ||
+                                        tapoIp == saved.hostOrEntity ||
+                                        rokuIp == saved.hostOrEntity ||
+                                        sonosIp == saved.hostOrEntity ||
+                                        deviceIp == saved.hostOrEntity ||
+                                        haEntityId == saved.hostOrEntity ||
+                                        wolMacAddress == saved.hostOrEntity
+                                    )
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = { applySavedDevice(saved) },
+                                    label = {
+                                        Text(
+                                            text = "${saved.name} (${saved.platform.displayName})",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("preset_saved_device_${saved.id}")
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Clear setup instructions + direct key link
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -803,6 +927,7 @@ fun SmartLightPresetDialog(
                                             kasaIp = dev.ip
                                             label = dev.alias
                                             testResult = null
+                                            onDeviceSaved(dev.alias, SmartLightPlatform.TPLINK_KASA, dev.ip, dev.model)
                                         }
                                         .testTag("kasa_device_${dev.ip}")
                                 ) {
@@ -1524,7 +1649,30 @@ fun SmartLightPresetDialog(
                             selectedPreset = sonosPreset,
                             onPresetChange = { sonosPreset = it; testResult = null },
                             volumePercent = sonosVolume,
-                            onVolumeChange = { sonosVolume = it; testResult = null }
+                            onVolumeChange = { sonosVolume = it; testResult = null },
+                            scanning = scanningSonos,
+                            scanDone = sonosScanDone,
+                            discovered = discoveredSonos,
+                            onScanSonos = {
+                                scanningSonos = true
+                                sonosScanDone = false
+                                testResult = null
+                                scope.launch {
+                                    val found = SonosLanController.discoverSonosDevices()
+                                    discoveredSonos = found
+                                    scanningSonos = false
+                                    sonosScanDone = true
+                                    if (found.size == 1 && sonosIp.isBlank()) {
+                                        sonosIp = found.first().ip
+                                        label = "${found.first().roomName} Sonos".take(28)
+                                    }
+                                }
+                            },
+                            onSelectSonos = { dev ->
+                                sonosIp = dev.ip
+                                label = "${dev.roomName} Sonos".take(28)
+                                testResult = null
+                            }
                         )
                     }
 
@@ -1636,6 +1784,106 @@ fun SmartLightPresetDialog(
                     }
                 }
 
+                // Optional Brightness & Warmth tuning for Kasa, Tapo, and Home Assistant lights
+                val supportsLightTuning = (
+                    platform == SmartLightPlatform.TPLINK_KASA ||
+                        platform == SmartLightPlatform.TPLINK_TAPO ||
+                        (platform == SmartLightPlatform.HOME_ASSISTANT &&
+                            haMode == HomeAssistantMode.REST_ENTITY &&
+                            haEntityId.trim().lowercase().startsWith("light."))
+                    ) && (variant != LightActionVariant.OFF || enableTogglePair)
+
+                if (supportsLightTuning) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(
+                            1.dp,
+                            if (useLightTuning) MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
+                            else Color.White.copy(alpha = 0.08f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Brightness & Warmth",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = if (useLightTuning) "$lightBrightness% • ${lightColorTemp}K when turning on" else "Optional dimming & color temperature",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = useLightTuning,
+                                    onCheckedChange = { useLightTuning = it; testResult = null },
+                                    modifier = Modifier.testTag("light_tuning_switch")
+                                )
+                            }
+
+                            if (useLightTuning) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "Brightness: $lightBrightness%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Slider(
+                                        value = lightBrightness.toFloat(),
+                                        onValueChange = { lightBrightness = it.roundToInt().coerceIn(1, 100); testResult = null },
+                                        valueRange = 1f..100f,
+                                        modifier = Modifier.testTag("light_brightness_slider")
+                                    )
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "Warmth: ${lightColorTemp}K",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                    Slider(
+                                        value = lightColorTemp.toFloat(),
+                                        onValueChange = {
+                                            val snapped = ((it / 100f).roundToInt() * 100).coerceIn(2500, 6500)
+                                            lightColorTemp = snapped
+                                            testResult = null
+                                        },
+                                        valueRange = 2500f..6500f,
+                                        modifier = Modifier.testTag("light_colortemp_slider")
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        listOf("Warm" to 2700, "Soft" to 4000, "Daylight" to 6000).forEach { (name, kelvin) ->
+                                            FilterChip(
+                                                selected = lightColorTemp == kelvin,
+                                                onClick = { lightColorTemp = kelvin; testResult = null },
+                                                label = { Text("$name ${kelvin}K", style = MaterialTheme.typography.labelSmall) },
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("light_ct_preset_$kelvin")
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 val supportsTogglePair = when (platform) {
                     SmartLightPlatform.IFTTT, SmartLightPlatform.AQARA, SmartLightPlatform.PHILIPS_HUE -> true
                     SmartLightPlatform.HOME_ASSISTANT -> haMode == HomeAssistantMode.WEBHOOK ||
@@ -1723,6 +1971,7 @@ fun SmartLightPresetDialog(
                     FilledTonalButton(
                         onClick = {
                             persistCurrentPlatformCredentials()
+                            saveCurrentDeviceIfApplicable()
                             testing = true
                             testResult = null
                             scope.launch {
@@ -1817,6 +2066,7 @@ fun SmartLightPresetDialog(
             Button(
                 onClick = {
                     persistCurrentPlatformCredentials()
+                    saveCurrentDeviceIfApplicable()
                     onApplyPreset(
                         previewPair,
                         enableTogglePair && previewPair.secondaryAction != null,

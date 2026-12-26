@@ -5,21 +5,38 @@ import com.example.automation.EspHomeDomain
 import com.example.automation.EspHomeLanController
 import com.example.automation.KasaDiscoveredDevice
 import com.example.automation.KasaLanController
+import com.example.automation.LanDeviceIpCache
 import com.example.automation.LightActionVariant
 import com.example.automation.PhoneUtilityPreset
 import com.example.automation.RokuActionPreset
+import com.example.automation.RokuDeviceItem
+import com.example.automation.RokuEcpController
+import com.example.automation.BackupImportResult
+import com.example.automation.RoutineBackupCodec
 import com.example.automation.RoutineExecutor
+import com.example.automation.RoutineShortcutManager
+import com.example.automation.SavedDevicesStore
+import com.example.automation.SavedSmartDevice
 import com.example.automation.SmartHomePlatformController
+import com.example.automation.SmartLightPlatform
 import com.example.automation.SmartLightPresetBuilder
 import com.example.automation.SonosActionPreset
+import com.example.automation.SonosDeviceItem
+import com.example.automation.SonosLanController
 import com.example.automation.SwitchBotCommandPreset
 import com.example.automation.TagBehaviorMode
+import com.example.automation.TapoDiscoveredDevice
+import com.example.automation.TapoLanController
 import com.example.automation.WakeOnLanController
+import com.example.data.ActionType
+import com.example.data.RoutineActionData
+import com.example.data.RoutineDocument
 import com.example.diagnostics.DebugLogStore
 import com.example.nfc.NfcTagProfile
 import com.example.nfc.Ntag215PayloadCodec
 import com.example.nfc.Ntag21xConfigPages
 import com.example.nfc.RoutineSchemaValidator
+import com.example.nfc.SchemaValidationStatus
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -461,4 +478,184 @@ class SmartHomeAndSecurityUnitTest {
             )
         )
     }
+
+    @Test
+    fun tapoRokuAndSonosDhcpAutoRecoveryMatchSafelyAndRejectPublicIps() {
+        val tapo1 = TapoDiscoveredDevice("192.168.1.45", "L535", "SMART.TAPOBULB", "KLAP", 2)
+        val tapo2 = TapoDiscoveredDevice("192.168.1.46", "P105", "SMART.TAPOPLUG", "KLAP", 2)
+        val tapoPublic = TapoDiscoveredDevice("8.8.8.8", "L535", "SMART.TAPOBULB", "KLAP", 2)
+
+        assertEquals(tapo1, TapoLanController.findBestMatchingTapoDevice(listOf(tapo1), "Bedroom Lamp"))
+        assertEquals(tapo1, TapoLanController.findBestMatchingTapoDevice(listOf(tapo1, tapo2), "Tapo L535"))
+        assertNull(TapoLanController.findBestMatchingTapoDevice(listOf(tapoPublic), "Tapo L535"))
+        assertNull(TapoLanController.findBestMatchingTapoDevice(listOf(tapo1, tapo2), "Unrelated Kitchen"))
+
+        val rokuLiving = RokuDeviceItem("192.168.1.80", "Living Room TV", "Roku Ultra")
+        val rokuBedroom = RokuDeviceItem("192.168.1.81", "Bedroom Roku", "Roku Stick")
+        val rokuPublic = RokuDeviceItem("1.1.1.1", "Living Room TV", "Roku Ultra")
+
+        assertEquals(rokuLiving, RokuEcpController.findBestMatchingRokuDevice(listOf(rokuLiving, rokuBedroom), "Living Room TV"))
+        assertNull(RokuEcpController.findBestMatchingRokuDevice(listOf(rokuPublic), "Living Room TV"))
+        assertNull(RokuEcpController.findBestMatchingRokuDevice(listOf(rokuLiving, rokuBedroom), "Garage"))
+
+        val sonosLiving = SonosDeviceItem("192.168.1.90", "Living Room", "Sonos Beam")
+        val sonosOffice = SonosDeviceItem("192.168.1.91", "Office", "Sonos One")
+        val sonosPublic = SonosDeviceItem("8.8.4.4", "Living Room", "Sonos Beam")
+
+        assertEquals(sonosLiving, SonosLanController.findBestMatchingSonosDevice(listOf(sonosLiving, sonosOffice), "Living Room Sonos"))
+        assertNull(SonosLanController.findBestMatchingSonosDevice(listOf(sonosPublic), "Living Room Sonos"))
+        assertNull(SonosLanController.findBestMatchingSonosDevice(listOf(sonosLiving, sonosOffice), "Basement"))
+    }
+
+    @Test
+    fun lightBrightnessWarmthTuningBuildersAndPayloadsClampAndSerializeCleanly() {
+        val kasaWarm = SmartLightPresetBuilder.buildKasa(
+            label = "Bedside",
+            deviceIp = "192.168.1.42",
+            variant = LightActionVariant.ON,
+            includeOppositePair = true,
+            brightnessPercent = 40,
+            colorTempKelvin = 2700
+        )
+        assertEquals("kasa://192.168.1.42/on?bri=40&ct=2700", kasaWarm.primaryAction.target)
+        assertEquals("kasa://192.168.1.42/off", kasaWarm.secondaryAction?.target)
+
+        val tapoCool = SmartLightPresetBuilder.buildTapo(
+            label = "Desk",
+            deviceIp = "192.168.1.45",
+            variant = LightActionVariant.TOGGLE,
+            includeOppositePair = false,
+            brightnessPercent = 150, // clamped to 100
+            colorTempKelvin = 7500   // clamped to 6500
+        )
+        assertEquals("tapo://192.168.1.45/toggle?bri=100&ct=6500", tapoCool.primaryAction.target)
+
+        val haLight = SmartLightPresetBuilder.buildHomeAssistantService(
+            label = "Night Lamp",
+            entityId = "light.bedroom",
+            variant = LightActionVariant.ON,
+            includeOppositePair = true,
+            brightnessPercent = 30,
+            colorTempKelvin = 2700
+        )
+        assertEquals("ha://call/light/turn_on?entity=light.bedroom&bri=30&ct=2700", haLight.primaryAction.target)
+        assertEquals("ha://call/light/turn_off?entity=light.bedroom", haLight.secondaryAction?.target)
+
+        val (parsedBri, parsedCt) = LanDeviceIpCache.parseLightTuningParams("bri=65&ct=3200")
+        assertEquals(65, parsedBri)
+        assertEquals(3200, parsedCt)
+
+        val kasaJson = KasaLanController.buildKasaTransitionJson(
+            isBulb = true,
+            desiredOn = true,
+            brightnessPct = 65,
+            colorTempKelvin = 3200
+        )
+        assertTrue(kasaJson.contains("\"on_off\":1"))
+        assertTrue(kasaJson.contains("\"brightness\":65"))
+        assertTrue(kasaJson.contains("\"color_temp\":3200"))
+
+        val tapoJson = TapoLanController.buildTapoSetDeviceInfoJson(
+            targetOn = true,
+            brightnessPct = 65,
+            colorTempKelvin = 3200
+        )
+        assertTrue(tapoJson.contains("\"device_on\":true"))
+        assertTrue(tapoJson.contains("\"brightness\":65"))
+        assertTrue(tapoJson.contains("\"color_temp\":3200"))
+    }
+
+    @Test
+    fun waitDelayActionAndShortcutRoutineIdValidationEnforceBoundsAndSafety() {
+        assertEquals(ActionType.WAIT_DELAY, ActionType.fromNameSafe("dly"))
+        assertEquals("dly", ActionType.WAIT_DELAY.shortCode)
+
+        assertTrue(RoutineShortcutManager.isValidRoutineId("local_rtn_a1b2c3d4"))
+        assertTrue(RoutineShortcutManager.isValidRoutineId("routine-01_ABC"))
+        assertFalse(RoutineShortcutManager.isValidRoutineId(""))
+        assertFalse(RoutineShortcutManager.isValidRoutineId("../etc/passwd"))
+        assertFalse(RoutineShortcutManager.isValidRoutineId("https://evil.example/x"))
+        assertFalse(RoutineShortcutManager.isValidRoutineId("a".repeat(200)))
+    }
+
+    @Test
+    fun savedDevicesStoreValidatesPrivateTargetsAndBlocksPublicOrCredentialedHosts() {
+        assertTrue(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.TPLINK_KASA, "192.168.1.42"))
+        assertTrue(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.TPLINK_TAPO, "10.0.0.15"))
+        assertTrue(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.ROKU_TV, "172.16.4.10"))
+        assertTrue(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.ESPHOME, "garage.local"))
+        assertTrue(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.HOME_ASSISTANT, "light.bedroom_lamp"))
+        assertTrue(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.WAKE_ON_LAN, "AA:BB:CC:DD:EE:FF"))
+
+        // Reject public IPs, loopback/metadata, embedded credentials, schemes, and malformed values
+        assertFalse(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.TPLINK_KASA, "8.8.8.8"))
+        assertFalse(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.TPLINK_TAPO, "169.254.169.254"))
+        assertFalse(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.ROKU_TV, "127.0.0.1"))
+        assertFalse(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.TPLINK_KASA, "admin:pass@192.168.1.42"))
+        assertFalse(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.TPLINK_KASA, "http://192.168.1.42"))
+        assertFalse(SavedDevicesStore.isValidDeviceTarget(SmartLightPlatform.HOME_ASSISTANT, "javascript:alert(1)"))
+
+        assertEquals(9999, SavedDevicesStore.defaultProbePort(SmartLightPlatform.TPLINK_KASA))
+        assertEquals(80, SavedDevicesStore.defaultProbePort(SmartLightPlatform.TPLINK_TAPO))
+        assertEquals(8060, SavedDevicesStore.defaultProbePort(SmartLightPlatform.ROKU_TV))
+        assertEquals(1400, SavedDevicesStore.defaultProbePort(SmartLightPlatform.SONOS))
+        assertNull(SavedDevicesStore.defaultProbePort(SmartLightPlatform.HOME_ASSISTANT))
+    }
+
+    @Test
+    fun routineBackupCodecStripsSecretsAndEnforcesImportSizeAndEmptyGuards() {
+        val leakyIfttt = RoutineActionData(
+            type = ActionType.WEBHOOK.name,
+            label = "IFTTT Lamp",
+            target = "https://user:pass@maker.ifttt.com/trigger/bed/with/key/SUPER_SECRET_IFTTT_KEY?token=TOP_SECRET_123",
+            method = "POST",
+            authHeader = "Bearer MY_PRIVATE_TOKEN"
+        )
+        val (cleanLeaky, strippedCount) = RoutineBackupCodec.sanitizeActionForExport(leakyIfttt)
+        assertEquals(4, strippedCount)
+        assertEquals("", cleanLeaky.authHeader)
+        assertFalse(cleanLeaky.target.contains("user:pass"))
+        assertFalse(cleanLeaky.target.contains("SUPER_SECRET_IFTTT_KEY"))
+        assertFalse(cleanLeaky.target.contains("TOP_SECRET_123"))
+        assertTrue(cleanLeaky.target.contains("REDACTED_KEY"))
+        assertTrue(cleanLeaky.target.contains("token=REDACTED"))
+
+        val safeAction = RoutineActionData(
+            type = ActionType.WEBHOOK.name,
+            label = "Bedroom Kasa",
+            target = "kasa://192.168.1.42/toggle",
+            method = "POST"
+        )
+        val (cleanSafe, safeStripped) = RoutineBackupCodec.sanitizeActionForExport(safeAction)
+        assertEquals(0, safeStripped)
+        assertEquals("kasa://192.168.1.42/toggle", cleanSafe.target)
+
+        // Enforce blank & oversized import file rejection before parsing
+        assertTrue(RoutineBackupCodec.parseBackupForImport("   ") is BackupImportResult.Failure)
+        val oversized = "A".repeat(RoutineBackupCodec.MAX_BACKUP_BYTES + 16)
+        val oversizedRes = RoutineBackupCodec.parseBackupForImport(oversized)
+        assertTrue(oversizedRes is BackupImportResult.Failure)
+        assertTrue((oversizedRes as BackupImportResult.Failure).reason.contains("256 KB"))
+    }
+
+    @Test
+    fun widgetSelectionPrioritizesFavoritesCapsAtFourAndFiltersInvalidIds() {
+        val routines = listOf(
+            RoutineDocument(id = "local_rtn_1", name = "One", room = "Living"),
+            RoutineDocument(id = "local_rtn_2", name = "Two", room = "Bedroom"),
+            RoutineDocument(id = "local_rtn_3", name = "Three", room = "Office"),
+            RoutineDocument(id = "local_rtn_4", name = "Four", room = "Kitchen"),
+            RoutineDocument(id = "local_rtn_5", name = "Five", room = "Garage"),
+            RoutineDocument(id = "../bad/id", name = "Bad", room = "Evil")
+        )
+        val entries = TapNcScenesWidgetProvider.selectWidgetEntries(
+            routines = routines,
+            favoriteIds = setOf("local_rtn_5", "local_rtn_3")
+        )
+        assertEquals(4, entries.size)
+        assertTrue(entries[0].isFavorite)
+        assertTrue(entries[1].isFavorite)
+        assertTrue(entries.none { it.id == "../bad/id" })
+    }
 }
+

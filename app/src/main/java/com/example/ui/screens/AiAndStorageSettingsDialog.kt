@@ -16,12 +16,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -43,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -50,29 +56,93 @@ import androidx.compose.ui.unit.dp
 import com.example.ai.AiProviderConfigStore
 import com.example.ai.AiProviderSettings
 import com.example.ai.AiProviderType
+import com.example.automation.BackupExportResult
+import com.example.automation.RoutineBackupCodec
 import com.example.ui.components.HelpInfoButton
 import com.example.ui.components.tapFlowInputColors
 import com.example.ui.theme.AmbientViolet
+import java.io.ByteArrayOutputStream
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AiAndStorageSettingsDialog(
     isLocalMode: Boolean,
     signedInEmail: String?,
+    routineCount: Int = 0,
     currentAiSettings: AiProviderSettings,
     onLoadProviderDefaults: (AiProviderType) -> AiProviderSettings,
     onSaveAiConfig: (provider: AiProviderType, baseUrl: String, model: String, newApiKey: String?) -> String?,
     onClearAiApiKey: (AiProviderType) -> Unit,
+    onExportBackup: () -> BackupExportResult? = { null },
+    onImportBackupJson: (String) -> Unit = {},
     onSwitchToLocalMode: () -> Unit,
     onSwitchToGoogleSignIn: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     var selectedProvider by remember(currentAiSettings) { mutableStateOf(currentAiSettings.provider) }
     var baseUrl by remember(currentAiSettings) { mutableStateOf(currentAiSettings.baseUrl) }
     var model by remember(currentAiSettings) { mutableStateOf(currentAiSettings.model) }
     var apiKeyInput by remember { mutableStateOf("") }
     var hasSavedKey by remember(currentAiSettings) { mutableStateOf(currentAiSettings.hasApiKey) }
     var validationError by remember { mutableStateOf<String?>(null) }
+    var backupStatusMessage by remember { mutableStateOf<String?>(null) }
+    var pendingExportResult by remember { mutableStateOf<BackupExportResult?>(null) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val payload = pendingExportResult
+        pendingExportResult = null
+        if (uri == null || payload == null) return@rememberLauncherForActivityResult
+        val writeRes = runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(payload.json.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: error("Unable to open destination file.")
+        }
+        backupStatusMessage = if (writeRes.isSuccess) {
+            buildString {
+                append("Exported ${payload.routineCount} scene${if (payload.routineCount == 1) "" else "s"}")
+                if (payload.strippedSecretsCount > 0) {
+                    append(" • ${payload.strippedSecretsCount} secret${if (payload.strippedSecretsCount == 1) "" else "s"} stripped")
+                }
+            }
+        } else {
+            "Export failed: ${writeRes.exceptionOrNull()?.message ?: "Unable to write file"}"
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val readRes = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val maxRead = RoutineBackupCodec.MAX_BACKUP_BYTES + 1
+                val buffer = ByteArrayOutputStream()
+                val chunk = ByteArray(4096)
+                var total = 0
+                while (total < maxRead) {
+                    val read = input.read(chunk, 0, minOf(chunk.size, maxRead - total))
+                    if (read <= 0) break
+                    buffer.write(chunk, 0, read)
+                    total += read
+                }
+                if (total > RoutineBackupCodec.MAX_BACKUP_BYTES) {
+                    error("Backup file is too large (max 256 KB).")
+                }
+                buffer.toString(Charsets.UTF_8.name())
+            } ?: error("Unable to read selected file.")
+        }
+        val json = readRes.getOrNull()
+        if (json != null) {
+            onImportBackupJson(json)
+            backupStatusMessage = "Restore processed — check status banner."
+        } else {
+            backupStatusMessage = readRes.exceptionOrNull()?.message ?: "Failed to read backup file."
+        }
+    }
 
     val inputColors = tapFlowInputColors()
 
@@ -182,6 +252,89 @@ fun AiAndStorageSettingsDialog(
                             ) {
                                 Text("Switch to Local Mode (No Google)")
                             }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+
+                // --- Privacy-Safe Routine Backup & Restore ---
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "PRIVACY-SAFE SCENE BACKUP",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Export your $routineCount saved scene${if (routineCount == 1) "" else "s"} as portable JSON or restore a previous backup. Passwords, Keystore tokens, and webhook keys are automatically stripped.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val result = onExportBackup()
+                                    if (result == null || result.routineCount == 0) {
+                                        backupStatusMessage = "Save at least one scene before exporting."
+                                    } else {
+                                        pendingExportResult = result
+                                        exportBackupLauncher.launch("tapnc_scenes_backup.json")
+                                    }
+                                },
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_export_backup_button")
+                            ) {
+                                Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Export JSON")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    importBackupLauncher.launch(arrayOf("application/json", "text/plain"))
+                                },
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_import_backup_button")
+                            ) {
+                                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text("Restore")
+                            }
+                        }
+                        if (!backupStatusMessage.isNullOrBlank()) {
+                            Text(
+                                text = backupStatusMessage!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.testTag("settings_backup_status")
+                            )
                         }
                     }
                 }

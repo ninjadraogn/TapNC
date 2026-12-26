@@ -90,6 +90,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import android.widget.Toast
 import com.example.automation.RoutineExecutionReport
 import com.example.automation.RoutineExecutor
+import com.example.automation.SavedSmartDevice
 import com.example.automation.TagBehaviorMode
 import com.example.automation.TagRuntimePrefs
 import com.example.data.ExecutionStatus
@@ -643,6 +644,8 @@ private fun TapNcConsoleShell(
     var currentTab by rememberSaveable { mutableStateOf(TapFlowTab.ROUTINES) }
     var showQuickGuide by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showSavedDevicesHub by remember { mutableStateOf(false) }
+    var presetInitialDevice by remember { mutableStateOf<SavedSmartDevice?>(null) }
     var schemaValidatorInitialJson by remember { mutableStateOf<String?>(null) }
 
     if (showQuickGuide) {
@@ -657,6 +660,11 @@ private fun TapNcConsoleShell(
     val aiSettings by viewModel.aiSettings.collectAsStateWithLifecycle()
     val silentTapMode by viewModel.silentTapMode.collectAsStateWithLifecycle()
     val muteTapFeedback by viewModel.muteTapFeedback.collectAsStateWithLifecycle()
+    val proToolsEnabled by viewModel.proToolsEnabled.collectAsStateWithLifecycle()
+    val quickTileRoutineId by viewModel.quickTileRoutineId.collectAsStateWithLifecycle()
+    val favoriteRoutineIds by viewModel.favoriteRoutineIds.collectAsStateWithLifecycle()
+    val savedDevices by viewModel.savedDevices.collectAsStateWithLifecycle()
+    val checkingDeviceIds by viewModel.checkingDeviceIds.collectAsStateWithLifecycle()
     val pendingTagTrust by viewModel.pendingTagTrust.collectAsStateWithLifecycle()
     val smartRules by viewModel.smartRules.collectAsStateWithLifecycle()
     val routinesState by viewModel.routinesState.collectAsStateWithLifecycle()
@@ -675,16 +683,38 @@ private fun TapNcConsoleShell(
     val debugEntries by DebugLogStore.entries.collectAsStateWithLifecycle()
     val hasErrorLogs = remember(debugEntries) { debugEntries.any { it.level == LogLevel.ERROR } }
 
+    if (showSavedDevicesHub) {
+        com.example.ui.screens.SavedDevicesHubDialog(
+            devices = savedDevices,
+            checkingDeviceIds = checkingDeviceIds,
+            onCheckDevice = { viewModel.checkSavedDeviceHealth(it) },
+            onCheckAll = { viewModel.checkAllSavedDevicesHealth() },
+            onUseInScene = { dev ->
+                presetInitialDevice = dev
+                showSavedDevicesHub = false
+                currentTab = TapFlowTab.WRITE
+            },
+            onDeleteDevice = { viewModel.deleteSavedDevice(it) },
+            onOpenPresetsToScan = {
+                currentTab = TapFlowTab.WRITE
+            },
+            onDismiss = { showSavedDevicesHub = false }
+        )
+    }
+
     if (showSettingsDialog) {
         AiAndStorageSettingsDialog(
             isLocalMode = isLocalMode || !viewModel.isCloudSynced,
             signedInEmail = signedInEmail,
+            routineCount = (routinesState as? CloudListState.Success)?.items?.size ?: 0,
             currentAiSettings = aiSettings,
             onLoadProviderDefaults = { viewModel.loadAiSettingsForProvider(it) },
             onSaveAiConfig = { provider, url, model, key ->
                 viewModel.saveAiProviderConfig(provider, url, model, key)
             },
             onClearAiApiKey = { viewModel.clearAiApiKey(it) },
+            onExportBackup = { viewModel.buildPrivacySafeBackup() },
+            onImportBackupJson = { viewModel.importPrivacySafeBackup(it) },
             onSwitchToLocalMode = {
                 signOut(credentialManager, scope) {
                     onSwitchToLocalMode()
@@ -1006,17 +1036,34 @@ private fun TapNcConsoleShell(
                                             currentTab = TapFlowTab.WRITE
                                         },
                                         onDeleteRoutine = { viewModel.deleteRoutine(it) },
-                                        onCreateNewRoutine = { currentTab = TapFlowTab.WRITE }
+                                        onCreateNewRoutine = { currentTab = TapFlowTab.WRITE },
+                                        quickTileRoutineId = quickTileRoutineId,
+                                        favoriteRoutineIds = favoriteRoutineIds,
+                                        savedDeviceCount = savedDevices.size,
+                                        onToggleFavorite = { viewModel.toggleFavoriteRoutine(it) },
+                                        onOpenSavedDevices = { showSavedDevicesHub = true },
+                                        onToggleQuickTile = { viewModel.toggleQuickTileRoutine(it) },
+                                        onPinRoutineShortcut = { viewModel.pinRoutineToHomeScreen(it) }
                                     )
 
                                     TapFlowTab.WRITE -> WriteTagScreen(
                                         state = writerState,
                                         isLocalMode = isLocalMode || !viewModel.isCloudSynced,
+                                        proToolsEnabled = proToolsEnabled,
+                                        onSetProToolsEnabled = { viewModel.setProToolsEnabled(it) },
                                         aiProviderLabel = aiSettings.provider.displayName,
                                         onOpenAiSettings = { showSettingsDialog = true },
                                         onUpdateMeta = { n, r, d -> viewModel.updateRoutineMeta(name = n, room = r, description = d) },
                                         onAddAction = { action, isSecondary -> viewModel.addActionStep(action, isSecondary) },
                                         onRemoveAction = { idx, isSecondary -> viewModel.removeActionStep(idx, isSecondary) },
+                                        onMoveAction = { idx, delta, isSecondary -> viewModel.moveActionStep(idx, delta, isSecondary) },
+                                        savedDevices = savedDevices,
+                                        presetInitialDevice = presetInitialDevice,
+                                        onClearPresetInitialDevice = { presetInitialDevice = null },
+                                        onDeviceSaved = { name, platform, host, model ->
+                                            viewModel.saveSmartDevice(name, platform, host, model)
+                                        },
+                                        onOpenSavedDevices = { showSavedDevicesHub = true },
                                         onSetBehaviorMode = { viewModel.setBehaviorMode(it) },
                                         onSetScheduleWindow = { s, e -> viewModel.setScheduleWindow(s, e) },
                                         onApplySmartLightPreset = { pair, toggle, append ->
@@ -1044,6 +1091,8 @@ private fun TapNcConsoleShell(
                                         tagsState = tagsState,
                                         routines = (routinesState as? CloudListState.Success)?.items.orEmpty(),
                                         smartRules = smartRules,
+                                        proToolsEnabled = proToolsEnabled,
+                                        onSetProToolsEnabled = { viewModel.setProToolsEnabled(it) },
                                         onArmInspect = { viewModel.armInspectMode() },
                                         onArmPermanentLock = { viewModel.armLockReadOnly(it) },
                                         onArmPasswordConfig = { np, cp -> viewModel.armPasswordConfig(np, cp) },

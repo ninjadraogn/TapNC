@@ -15,9 +15,17 @@ import com.example.ai.AiProviderConfigStore
 import com.example.ai.AiProviderSettings
 import com.example.ai.AiProviderType
 import com.example.ai.MultiProviderAiService
+import com.example.TapNcScenesWidgetProvider
+import com.example.automation.BackupExportResult
+import com.example.automation.BackupImportResult
 import com.example.automation.BuiltPresetPair
+import com.example.automation.RoutineBackupCodec
 import com.example.automation.RoutineExecutionReport
 import com.example.automation.RoutineExecutor
+import com.example.automation.RoutineShortcutManager
+import com.example.automation.SavedDevicesStore
+import com.example.automation.SavedSmartDevice
+import com.example.automation.SmartLightPlatform
 import com.example.automation.TagBehaviorMode
 import com.example.automation.TagRuntimePrefs
 import com.example.automation.TagSmartRule
@@ -151,6 +159,7 @@ class TapFlowViewModel(
 
     private val appPackageName = appContext.packageName
     private val runtimePrefs = TagRuntimePrefs(appContext)
+    private val savedDevicesStore = SavedDevicesStore(appContext)
 
     private val _aiSettings = MutableStateFlow(aiConfigStore.loadSettings())
     val aiSettings: StateFlow<AiProviderSettings> = _aiSettings.asStateFlow()
@@ -160,6 +169,21 @@ class TapFlowViewModel(
 
     private val _muteTapFeedback = MutableStateFlow(runtimePrefs.isMuteTapFeedback())
     val muteTapFeedback: StateFlow<Boolean> = _muteTapFeedback.asStateFlow()
+
+    private val _proToolsEnabled = MutableStateFlow(runtimePrefs.isProToolsEnabled())
+    val proToolsEnabled: StateFlow<Boolean> = _proToolsEnabled.asStateFlow()
+
+    private val _quickTileRoutineId = MutableStateFlow(runtimePrefs.getQuickTileRoutineId())
+    val quickTileRoutineId: StateFlow<String?> = _quickTileRoutineId.asStateFlow()
+
+    private val _favoriteRoutineIds = MutableStateFlow(runtimePrefs.getFavoriteRoutineIds())
+    val favoriteRoutineIds: StateFlow<Set<String>> = _favoriteRoutineIds.asStateFlow()
+
+    private val _savedDevices = MutableStateFlow(savedDevicesStore.loadAll())
+    val savedDevices: StateFlow<List<SavedSmartDevice>> = _savedDevices.asStateFlow()
+
+    private val _checkingDeviceIds = MutableStateFlow<Set<String>>(emptySet())
+    val checkingDeviceIds: StateFlow<Set<String>> = _checkingDeviceIds.asStateFlow()
 
     private val _smartRules = MutableStateFlow(runtimePrefs.getAllSmartRules())
     val smartRules: StateFlow<Map<String, TagSmartRule>> = _smartRules.asStateFlow()
@@ -263,6 +287,17 @@ class TapFlowViewModel(
 
     init {
         recomputeDraftValidation()
+        viewModelScope.launch {
+            routinesState.collect { state ->
+                if (state is CloudListState.Success) {
+                    TapNcScenesWidgetProvider.syncSnapshotAndRefresh(
+                        context = appContext,
+                        routines = state.items,
+                        favoriteIds = _favoriteRoutineIds.value
+                    )
+                }
+            }
+        }
     }
 
     fun loadAiSettingsForProvider(provider: AiProviderType): AiProviderSettings {
@@ -327,6 +362,155 @@ class TapFlowViewModel(
             "Quiet Tap ON — app vibration & in-app NFC chime muted"
         } else {
             "Quiet Tap OFF — haptic buzz & NFC sound enabled"
+        }
+    }
+
+    fun setProToolsEnabled(enabled: Boolean) {
+        runtimePrefs.setProToolsEnabled(enabled)
+        _proToolsEnabled.value = enabled
+        if (!enabled && _writerState.value.rawJsonMode) {
+            setRawJsonMode(false)
+        }
+        DebugLogStore.i(LogCategory.APP, "Studio & Lab Pro Tools set to $enabled")
+    }
+
+    fun pinRoutineToHomeScreen(routine: RoutineDocument) {
+        val (_, message) = RoutineShortcutManager.pinRoutineToHomeScreen(appContext, routine)
+        _snackbarMessage.value = message
+    }
+
+    fun toggleQuickTileRoutine(routine: RoutineDocument) {
+        val currentId = _quickTileRoutineId.value
+        if (currentId == routine.id) {
+            runtimePrefs.clearQuickTileRoutine()
+            _quickTileRoutineId.value = null
+            RoutineShortcutManager.requestQuickTileRefresh(appContext)
+            _snackbarMessage.value = "Unpinned '${routine.name}' from Quick Settings tile"
+        } else {
+            runtimePrefs.setQuickTileRoutine(routine.id, routine.name)
+            _quickTileRoutineId.value = routine.id
+            RoutineShortcutManager.requestQuickTileRefresh(appContext)
+            _snackbarMessage.value = "Pinned '${routine.name}' to Quick Settings tile (add TapNC in Quick Settings)"
+        }
+    }
+
+    fun toggleFavoriteRoutine(routine: RoutineDocument) {
+        val updated = runtimePrefs.toggleFavoriteRoutineId(routine.id)
+        val nowFavorite = routine.id in updated
+        _favoriteRoutineIds.value = updated
+        val currentRoutines = (routinesState.value as? CloudListState.Success)?.items.orEmpty()
+        TapNcScenesWidgetProvider.syncSnapshotAndRefresh(appContext, currentRoutines, updated)
+        _snackbarMessage.value = if (nowFavorite) {
+            "Pinned '${routine.name}' to Favorites & Widget"
+        } else {
+            "Removed '${routine.name}' from Favorites"
+        }
+    }
+
+    fun saveSmartDevice(
+        name: String,
+        platform: SmartLightPlatform,
+        hostOrEntity: String,
+        model: String = ""
+    ) {
+        val saved = savedDevicesStore.upsertDevice(name, platform, hostOrEntity, model) ?: return
+        _savedDevices.value = savedDevicesStore.loadAll()
+        DebugLogStore.d(LogCategory.APP, "Saved reusable device '${saved.name}' (${saved.platform.displayName})")
+    }
+
+    fun deleteSavedDevice(deviceId: String) {
+        _savedDevices.value = savedDevicesStore.deleteDevice(deviceId)
+        _snackbarMessage.value = "Removed device from My Saved Devices"
+    }
+
+    fun checkSavedDeviceHealth(device: SavedSmartDevice) {
+        if (device.id in _checkingDeviceIds.value) return
+        _checkingDeviceIds.update { it + device.id }
+        viewModelScope.launch {
+            try {
+                val res = SavedDevicesStore.checkDeviceHealth(appContext, device, allowDhcpRefresh = true)
+                _savedDevices.value = savedDevicesStore.updateDeviceHealth(res)
+                _snackbarMessage.value = "${device.name}: ${res.detail}"
+            } finally {
+                _checkingDeviceIds.update { it - device.id }
+            }
+        }
+    }
+
+    fun checkAllSavedDevicesHealth() {
+        val list = _savedDevices.value
+        if (list.isEmpty()) return
+        val ids = list.map { it.id }.toSet()
+        _checkingDeviceIds.update { it + ids }
+        viewModelScope.launch {
+            var online = 0
+            var refreshed = 0
+            try {
+                for (dev in list) {
+                    val res = SavedDevicesStore.checkDeviceHealth(appContext, dev, allowDhcpRefresh = true)
+                    _savedDevices.value = savedDevicesStore.updateDeviceHealth(res)
+                    if (res.reachable) online++
+                    if (res.updatedHost != null) refreshed++
+                    _checkingDeviceIds.update { it - dev.id }
+                }
+                _snackbarMessage.value = buildString {
+                    append("Checked ${list.size} devices: $online online")
+                    if (refreshed > 0) append(" • $refreshed IP${if (refreshed == 1) "" else "s"} auto-refreshed")
+                }
+            } finally {
+                _checkingDeviceIds.update { it - ids }
+            }
+        }
+    }
+
+    fun buildPrivacySafeBackup(): BackupExportResult {
+        val current = (routinesState.value as? CloudListState.Success)?.items.orEmpty()
+        return RoutineBackupCodec.exportPrivacySafeBackup(current)
+    }
+
+    fun importPrivacySafeBackup(rawJson: String) {
+        when (val parsed = RoutineBackupCodec.parseBackupForImport(rawJson, ownPackageName = appPackageName)) {
+            is BackupImportResult.Failure -> {
+                _snackbarMessage.value = parsed.reason
+            }
+            is BackupImportResult.Success -> {
+                viewModelScope.launch {
+                    val existingKeys = (routinesState.value as? CloudListState.Success)
+                        ?.items
+                        ?.map { "${it.name.trim().lowercase()}|${it.compactJson.trim()}" }
+                        ?.toSet()
+                        .orEmpty()
+                    var imported = 0
+                    var duplicates = 0
+                    for (item in parsed.routines) {
+                        val key = "${item.name.trim().lowercase()}|${item.compactJson.trim()}"
+                        if (key in existingKeys) {
+                            duplicates++
+                            continue
+                        }
+                        val res = repository.createRoutine(
+                            name = item.name,
+                            room = item.room,
+                            iconKey = item.iconKey,
+                            description = item.description,
+                            actions = item.actions,
+                            compactJson = item.compactJson,
+                            estimatedBytes = item.estimatedBytes
+                        )
+                        if (res.isSuccess) imported++
+                    }
+                    DebugLogStore.i(
+                        LogCategory.APP,
+                        "Imported $imported routine(s) from privacy-safe JSON backup",
+                        "duplicates=$duplicates, skippedInvalid=${parsed.skippedInvalidCount}"
+                    )
+                    _snackbarMessage.value = buildString {
+                        append("Restored $imported scene${if (imported == 1) "" else "s"}")
+                        if (duplicates > 0) append(" • $duplicates already existed")
+                        if (parsed.skippedInvalidCount > 0) append(" • ${parsed.skippedInvalidCount} invalid skipped")
+                    }
+                }
+            }
         }
     }
 
@@ -441,6 +625,29 @@ class TapFlowViewModel(
             } else {
                 if (index !in current.actions.indices) return@update current
                 val mutable = current.actions.toMutableList().apply { removeAt(index) }
+                syncAndValidate(current.copy(actions = mutable))
+            }
+        }
+    }
+
+    fun moveActionStep(index: Int, delta: Int, isSecondary: Boolean = false) {
+        _writerState.update { current ->
+            val targetIdx = index + delta
+            if (isSecondary) {
+                if (index !in current.secondaryActions.indices || targetIdx !in current.secondaryActions.indices) {
+                    return@update current
+                }
+                val mutable = current.secondaryActions.toMutableList()
+                val item = mutable.removeAt(index)
+                mutable.add(targetIdx, item)
+                syncAndValidate(current.copy(secondaryActions = mutable))
+            } else {
+                if (index !in current.actions.indices || targetIdx !in current.actions.indices) {
+                    return@update current
+                }
+                val mutable = current.actions.toMutableList()
+                val item = mutable.removeAt(index)
+                mutable.add(targetIdx, item)
                 syncAndValidate(current.copy(actions = mutable))
             }
         }

@@ -664,7 +664,7 @@ object RoutineSchemaValidator {
                     jsonPath = "$itemPath.t",
                     ruleTitle = "Unknown Action Type",
                     message = "Unsupported action type '$rawType'.",
-                    fixHint = "Use gh (Google Home), wh (Webhook/Smart Home), vol, dnd, set, app, or tmr."
+                    fixHint = "Use gh (Google Home), wh (Webhook/Smart Home), vol, dnd, set, app, tmr, or dly."
                 )
                 continue
             }
@@ -809,6 +809,27 @@ object RoutineSchemaValidator {
                         )
                     }
                 }
+                ActionType.WAIT_DELAY -> {
+                    detectedPlatforms += "Wait Delay"
+                    matchedProfiles += RoutineSchemaProfile.DEVICE_UTILITIES
+                    val secs = (valRaw as? Number)?.toInt()
+                    if (!hasVal || secs == null || secs !in 1..300) {
+                        checks += SchemaCheckItem(
+                            severity = SchemaSeverity.ERROR,
+                            jsonPath = "$itemPath.val",
+                            ruleTitle = "Invalid Wait Delay",
+                            message = "Wait Delay 'val' must be between 1 and 300 seconds (found '${valRaw ?: "missing"}').",
+                            fixHint = "Set \"val\":5 for a 5-second pause between steps."
+                        )
+                    } else {
+                        checks += SchemaCheckItem(
+                            severity = SchemaSeverity.PASS,
+                            jsonPath = itemPath,
+                            ruleTitle = "Wait Delay Step",
+                            message = "Pauses ${secs}s before running the next action."
+                        )
+                    }
+                }
             }
         }
     }
@@ -941,6 +962,10 @@ object RoutineSchemaValidator {
                 val domain = segments.getOrNull(0)?.lowercase().orEmpty()
                 val service = segments.getOrNull(1)?.lowercase().orEmpty()
                 val entity = queryMap["entity"].orEmpty()
+                val briRaw = queryMap["bri"]
+                val ctRaw = queryMap["ct"]
+                val briInvalid = briRaw != null && (briRaw.toIntOrNull()?.let { it !in 1..100 } ?: true)
+                val ctInvalid = ctRaw != null && (ctRaw.toIntOrNull()?.let { it !in 2500..6500 } ?: true)
                 when {
                     segments.size < 2 || !SAFE_DOMAIN_REGEX.matches(domain) || !SAFE_DOMAIN_REGEX.matches(service) ->
                         checks += SchemaCheckItem(
@@ -958,12 +983,36 @@ object RoutineSchemaValidator {
                             message = "Entity '$entity' must follow <domain>.<name> (for example light.bedroom).",
                             fixHint = "Use ?entity=$domain.my_device"
                         )
-                    else -> checks += SchemaCheckItem(
-                        severity = SchemaSeverity.PASS,
-                        jsonPath = "$basePath.u",
-                        ruleTitle = "Home Assistant Service Call",
-                        message = "Valid HA service '$domain.$service'" + if (entity.isNotEmpty()) " on '$entity'." else "."
-                    )
+                    briInvalid ->
+                        checks += SchemaCheckItem(
+                            severity = SchemaSeverity.ERROR,
+                            jsonPath = "$basePath.u",
+                            ruleTitle = "Invalid Brightness Parameter",
+                            message = "Query parameter 'bri' must be an integer from 1 to 100 (found '$briRaw').",
+                            fixHint = "Use &bri=75 for 75% brightness."
+                        )
+                    ctInvalid ->
+                        checks += SchemaCheckItem(
+                            severity = SchemaSeverity.ERROR,
+                            jsonPath = "$basePath.u",
+                            ruleTitle = "Invalid Color Temperature",
+                            message = "Query parameter 'ct' must be between 2500 and 6500 Kelvin (found '$ctRaw').",
+                            fixHint = "Use &ct=2700 for warm white or &ct=6000 for daylight."
+                        )
+                    else -> {
+                        val tuningNote = buildString {
+                            if (briRaw != null) append(" • $briRaw% brightness")
+                            if (ctRaw != null) append(" • ${ctRaw}K")
+                        }
+                        checks += SchemaCheckItem(
+                            severity = SchemaSeverity.PASS,
+                            jsonPath = "$basePath.u",
+                            ruleTitle = "Home Assistant Service Call",
+                            message = "Valid HA service '$domain.$service'" +
+                                (if (entity.isNotEmpty()) " on '$entity'" else "") +
+                                "$tuningNote."
+                        )
+                    }
                 }
             }
             else -> checks += SchemaCheckItem(
@@ -1205,6 +1254,11 @@ object RoutineSchemaValidator {
         val parsed = runCatching { URI(rawUri) }.getOrNull()
         val ip = parsed?.host?.trim().orEmpty()
         val cmd = parsed?.path?.trim('/')?.substringBefore('/')?.lowercase().orEmpty()
+        val queryMap = parseQuery(parsed?.rawQuery)
+        val briRaw = queryMap["bri"]
+        val ctRaw = queryMap["ct"]
+        val briInvalid = briRaw != null && (briRaw.toIntOrNull()?.let { it !in 1..100 } ?: true)
+        val ctInvalid = ctRaw != null && (ctRaw.toIntOrNull()?.let { it !in 2500..6500 } ?: true)
         when {
             !parsed?.rawUserInfo.isNullOrEmpty() -> checks += SchemaCheckItem(
                 severity = SchemaSeverity.ERROR,
@@ -1227,12 +1281,32 @@ object RoutineSchemaValidator {
                 message = "Unsupported command '$cmd'. Allowed: on, off, toggle.",
                 fixHint = "Use /on, /off, or /toggle."
             )
-            else -> checks += SchemaCheckItem(
-                severity = SchemaSeverity.PASS,
+            briInvalid -> checks += SchemaCheckItem(
+                severity = SchemaSeverity.ERROR,
                 jsonPath = "$basePath.u",
-                ruleTitle = "$label Local LAN",
-                message = "Valid local $label command '$cmd' for $ip."
+                ruleTitle = "Invalid Brightness Parameter",
+                message = "Query parameter 'bri' must be an integer from 1 to 100 (found '$briRaw').",
+                fixHint = "Use ?bri=75 for 75% brightness."
             )
+            ctInvalid -> checks += SchemaCheckItem(
+                severity = SchemaSeverity.ERROR,
+                jsonPath = "$basePath.u",
+                ruleTitle = "Invalid Color Temperature",
+                message = "Query parameter 'ct' must be between 2500 and 6500 Kelvin (found '$ctRaw').",
+                fixHint = "Use ?ct=2700 for warm white or ?ct=6000 for daylight."
+            )
+            else -> {
+                val tuningNote = buildString {
+                    if (briRaw != null) append(" • $briRaw% brightness")
+                    if (ctRaw != null) append(" • ${ctRaw}K")
+                }
+                checks += SchemaCheckItem(
+                    severity = SchemaSeverity.PASS,
+                    jsonPath = "$basePath.u",
+                    ruleTitle = "$label Local LAN",
+                    message = "Valid local $label command '$cmd' for $ip$tuningNote."
+                )
+            }
         }
     }
 

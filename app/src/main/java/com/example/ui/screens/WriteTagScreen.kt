@@ -24,9 +24,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.DevicesOther
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -79,7 +82,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.LaunchedEffect
 import com.example.automation.BuiltPresetPair
+import com.example.automation.SavedSmartDevice
+import com.example.automation.SmartLightPlatform
 import com.example.automation.TagBehaviorMode
 import com.example.data.ActionType
 import com.example.data.RoutineActionData
@@ -101,11 +107,19 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 fun WriteTagScreen(
     state: WriterDraftState,
     isLocalMode: Boolean = false,
+    proToolsEnabled: Boolean = false,
+    onSetProToolsEnabled: (Boolean) -> Unit = {},
     aiProviderLabel: String = "Built-in Gemini",
     onOpenAiSettings: () -> Unit = {},
     onUpdateMeta: (name: String?, room: String?, description: String?) -> Unit,
     onAddAction: (RoutineActionData, Boolean) -> Unit,
     onRemoveAction: (Int, Boolean) -> Unit,
+    onMoveAction: (index: Int, delta: Int, isSecondary: Boolean) -> Unit = { _, _, _ -> },
+    savedDevices: List<SavedSmartDevice> = emptyList(),
+    presetInitialDevice: SavedSmartDevice? = null,
+    onClearPresetInitialDevice: () -> Unit = {},
+    onDeviceSaved: (name: String, platform: SmartLightPlatform, hostOrEntity: String, model: String) -> Unit = { _, _, _, _ -> },
+    onOpenSavedDevices: () -> Unit = {},
     onSetBehaviorMode: (TagBehaviorMode) -> Unit,
     onSetScheduleWindow: (Int, Int) -> Unit,
     onApplySmartLightPreset: (BuiltPresetPair, Boolean, Boolean) -> Unit,
@@ -129,12 +143,20 @@ fun WriteTagScreen(
     var showAiStudio by remember { mutableStateOf(false) }
     var showSecurityPanel by remember { mutableStateOf(false) }
     var addActionTargetSecondary by remember { mutableStateOf<Boolean?>(null) }
+    var addActionInitialType by remember { mutableStateOf(ActionType.WEBHOOK) }
     var showSmartLightPresets by remember { mutableStateOf(false) }
+
+    LaunchedEffect(presetInitialDevice?.id) {
+        if (presetInitialDevice != null) {
+            showSmartLightPresets = true
+        }
+    }
 
     val inputColors = tapFlowInputColors()
 
     addActionTargetSecondary?.let { isSecondary ->
         AddActionStepDialog(
+            initialType = addActionInitialType,
             onDismiss = { addActionTargetSecondary = null },
             onAdd = { action ->
                 onAddAction(action, isSecondary)
@@ -160,11 +182,18 @@ fun WriteTagScreen(
     if (showSmartLightPresets) {
         SmartLightPresetDialog(
             hasExistingRealActions = hasExistingRealActions,
-            onDismiss = { showSmartLightPresets = false },
+            savedDevices = savedDevices,
+            initialDevice = presetInitialDevice,
+            onDeviceSaved = onDeviceSaved,
+            onDismiss = {
+                showSmartLightPresets = false
+                onClearPresetInitialDevice()
+            },
             onTestAction = onTestAction,
             onApplyPreset = { pair, enableToggle, append ->
                 onApplySmartLightPreset(pair, enableToggle, append)
                 showSmartLightPresets = false
+                onClearPresetInitialDevice()
             }
         )
     }
@@ -176,37 +205,51 @@ fun WriteTagScreen(
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Sleek Compact Tag Storage Gauge + Target Tag Chip Selector
+        // 0. Guided Simple vs Pro Tools Switcher
+        item {
+            SegmentedPillRow(
+                items = listOf(false, true),
+                selected = proToolsEnabled,
+                onSelect = onSetProToolsEnabled,
+                label = { isPro -> if (isPro) "Pro Tools" else "Simple Mode" },
+                icon = { isPro -> if (isPro) Icons.Rounded.Code else Icons.Rounded.AutoAwesome },
+                testTagPrefix = "studio_complexity"
+            )
+        }
+
+        // 1. Sleek Compact Tag Storage Gauge (+ Pro Target Tag Chip Selector)
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Ntag215CapacityMeter(validation = state.validation)
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(horizontal = 2.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(NfcTagProfile.entries, key = { it.name }) { profile ->
-                        val selected = state.targetTagProfile == profile
-                        FilterChip(
-                            selected = selected,
-                            onClick = { onSetTargetTagProfile(profile) },
-                            label = {
-                                Text(
-                                    text = profile.shortLabel,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            modifier = Modifier.testTag("tag_profile_chip_${profile.name.lowercase()}")
+                if (proToolsEnabled) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(horizontal = 2.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(NfcTagProfile.entries, key = { it.name }) { profile ->
+                            val selected = state.targetTagProfile == profile
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSetTargetTagProfile(profile) },
+                                label = {
+                                    Text(
+                                        text = profile.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                modifier = Modifier.testTag("tag_profile_chip_${profile.name.lowercase()}")
+                            )
+                        }
+                    }
+                    if (state.targetTagProfile == NfcTagProfile.NTAG213) {
+                        Text(
+                            text = "NTAG213 compact mode: AAR disabled to save ~46B so 1-action routines fit inside 144 bytes.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp)
                         )
                     }
-                }
-                if (state.targetTagProfile == NfcTagProfile.NTAG213) {
-                    Text(
-                        text = "NTAG213 compact mode: AAR disabled to save ~46B so 1-action routines fit inside 144 bytes.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
                 }
             }
         }
@@ -334,6 +377,65 @@ fun WriteTagScreen(
             }
         }
 
+        // 2b. Saved Devices Hub quick strip
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.medium)
+                    .clickable { onOpenSavedDevices() }
+                    .testTag("studio_open_saved_devices_button")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DevicesOther,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "My Saved Devices (${savedDevices.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (savedDevices.isEmpty()) {
+                                    "Reuse scanned lights, TVs & speakers + Wi-Fi health checks"
+                                } else {
+                                    "Tap to ping online status, refresh IPs, or pick for this scene"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Open",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+        }
+
         // Collapsible Gemini AI Prompt Studio
         item {
             AnimatedVisibility(visible = showAiStudio || state.aiBusy || !state.aiStatusMessage.isNullOrBlank() || !state.aiErrorMessage.isNullOrBlank()) {
@@ -441,7 +543,8 @@ fun WriteTagScreen(
             }
         }
 
-        // 3. Sleek Segmented Mode Switcher: Visual Builder vs JSON Code + Live Schema Validator Strip
+        // 3. Sleek Segmented Mode Switcher: Visual Builder vs JSON Code + Live Schema Validator Strip (Pro Tools)
+        if (proToolsEnabled) {
         item {
             val activeJsonForSchema = if (state.rawJsonMode) state.rawJsonText else state.validation.minifiedJson
             val quickSchema = remember(activeJsonForSchema, state.targetTagProfile, state.includeAar) {
@@ -542,6 +645,7 @@ fun WriteTagScreen(
                 }
             }
         }
+        }
 
         // 4. Clean Tag Identity Card
         item {
@@ -590,7 +694,8 @@ fun WriteTagScreen(
             }
         }
 
-        // 4b. Works On (Other Phones / Multi-Phone Compatibility)
+        // 4b. Works On (Other Phones / Multi-Phone Compatibility — Pro Tools)
+        if (proToolsEnabled) {
         item {
             ConsoleCard(
                 borderColor = if (state.compatibilityMode == TagCompatibilityMode.UNIVERSAL_WEB_LINK) {
@@ -697,9 +802,10 @@ fun WriteTagScreen(
                 }
             }
         }
+        }
 
-        // 5. Visual Builder OR Custom JSON Editor
-        if (!state.rawJsonMode) {
+        // 5. Visual Builder OR Custom JSON Editor (Simple mode always stays in Visual Builder)
+        if (!state.rawJsonMode || !proToolsEnabled) {
             // Horizontal 3-Way Behavior Selector (Single / Toggle / Schedule)
             item {
                 ConsoleCard {
@@ -770,21 +876,44 @@ fun WriteTagScreen(
                     Text(
                         text = primaryTitle,
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground
+                        color = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.weight(1f)
                     )
-                    FilledTonalButton(
-                        onClick = { addActionTargetSecondary = false },
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.primary
-                        ),
-                        modifier = Modifier.testTag("add_action_step_button")
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Add Step")
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(
+                            onClick = {
+                                addActionInitialType = ActionType.WAIT_DELAY
+                                addActionTargetSecondary = false
+                            },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
+                                contentColor = MaterialTheme.colorScheme.secondary
+                            ),
+                            modifier = Modifier.testTag("add_wait_delay_button")
+                        ) {
+                            Icon(Icons.Rounded.Schedule, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Wait")
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                addActionInitialType = ActionType.WEBHOOK
+                                addActionTargetSecondary = false
+                            },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.primary
+                            ),
+                            modifier = Modifier.testTag("add_action_step_button")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Add Step")
+                        }
                     }
                 }
             }
@@ -792,8 +921,11 @@ fun WriteTagScreen(
             itemsIndexed(state.actions) { index, action ->
                 ActionStepRowCard(
                     index = index,
+                    totalCount = state.actions.size,
                     action = action,
                     testTagPrefix = "remove_step",
+                    onMoveUp = { onMoveAction(index, -1, false) },
+                    onMoveDown = { onMoveAction(index, 1, false) },
                     onRemove = { onRemoveAction(index, false) }
                 )
             }
@@ -817,7 +949,10 @@ fun WriteTagScreen(
                             color = MaterialTheme.colorScheme.secondary
                         )
                         FilledTonalButton(
-                            onClick = { addActionTargetSecondary = true },
+                            onClick = {
+                                addActionInitialType = ActionType.WEBHOOK
+                                addActionTargetSecondary = true
+                            },
                             shape = RoundedCornerShape(50),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
@@ -847,8 +982,11 @@ fun WriteTagScreen(
                     itemsIndexed(state.secondaryActions) { index, action ->
                         ActionStepRowCard(
                             index = index,
+                            totalCount = state.secondaryActions.size,
                             action = action,
                             testTagPrefix = "remove_secondary_step",
+                            onMoveUp = { onMoveAction(index, -1, true) },
+                            onMoveDown = { onMoveAction(index, 1, true) },
                             onRemove = { onRemoveAction(index, true) }
                         )
                     }
@@ -898,7 +1036,8 @@ fun WriteTagScreen(
             }
         }
 
-        // 6. Collapsible Hardware Lock & Security Drawer
+        // 6. Collapsible Hardware Lock & Security Drawer (Pro Tools, or visible if a lock is already selected)
+        if (proToolsEnabled || state.lockMode != TagLockMode.NONE) {
         item {
             val securitySummary = buildString {
                 append(
@@ -1090,6 +1229,7 @@ fun WriteTagScreen(
                 }
             }
         }
+        }
 
         // 7. Prominent Primary CTA Cluster
         item {
@@ -1157,22 +1297,24 @@ fun WriteTagScreen(
                     Text(if (isLocalMode) "Save Local" else "Save Cloud")
                 }
 
-                FilledTonalButton(
-                    onClick = onArmBatchClone,
-                    enabled = state.validation.canWrite,
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
-                        contentColor = MaterialTheme.colorScheme.secondary
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("arm_batch_clone_writer_button")
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Batch Clone")
+                if (proToolsEnabled) {
+                    FilledTonalButton(
+                        onClick = onArmBatchClone,
+                        enabled = state.validation.canWrite,
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f),
+                            contentColor = MaterialTheme.colorScheme.secondary
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("arm_batch_clone_writer_button")
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Batch Clone")
+                    }
                 }
 
                 HelpInfoButton(
@@ -1190,14 +1332,18 @@ fun WriteTagScreen(
 @Composable
 private fun ActionStepRowCard(
     index: Int,
+    totalCount: Int = 1,
     action: RoutineActionData,
     testTagPrefix: String,
+    onMoveUp: () -> Unit = {},
+    onMoveDown: () -> Unit = {},
     onRemove: () -> Unit
 ) {
     val type = action.actionType()
     val (accent, icon) = when (type) {
         ActionType.WEBHOOK -> MaterialTheme.colorScheme.tertiary to Icons.Rounded.Http
         ActionType.GOOGLE_HOME -> MaterialTheme.colorScheme.primary to Icons.Rounded.Home
+        ActionType.WAIT_DELAY -> MaterialTheme.colorScheme.secondary to Icons.Rounded.Schedule
         else -> MaterialTheme.colorScheme.secondary to Icons.Rounded.Smartphone
     }
 
@@ -1229,13 +1375,44 @@ private fun ActionStepRowCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val stepSubtitle = when {
+                    type == ActionType.WAIT_DELAY -> "Pause ${action.valueInt.coerceIn(1L, 300L)}s before next step"
+                    action.target.isNotBlank() -> action.target
+                    else -> "${type.displayLabel} • ${action.valueInt}"
+                }
                 Text(
-                    text = if (action.target.isNotBlank()) action.target else "${type.displayLabel} • ${action.valueInt}",
+                    text = stepSubtitle,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (totalCount > 1) {
+                IconButton(
+                    onClick = onMoveUp,
+                    enabled = index > 0,
+                    modifier = Modifier.testTag("${testTagPrefix}_up_$index")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowUpward,
+                        contentDescription = "Move step ${index + 1} up",
+                        tint = if (index > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                IconButton(
+                    onClick = onMoveDown,
+                    enabled = index < totalCount - 1,
+                    modifier = Modifier.testTag("${testTagPrefix}_down_$index")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowDownward,
+                        contentDescription = "Move step ${index + 1} down",
+                        tint = if (index < totalCount - 1) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
             }
             IconButton(
                 onClick = onRemove,
@@ -1254,26 +1431,36 @@ private fun ActionStepRowCard(
 
 @Composable
 private fun AddActionStepDialog(
+    initialType: ActionType = ActionType.WEBHOOK,
     onDismiss: () -> Unit,
     onAdd: (RoutineActionData) -> Unit
 ) {
-    var selectedType by remember { mutableStateOf(ActionType.WEBHOOK) }
-    var label by remember { mutableStateOf("Smart Light Webhook") }
-    var target by remember { mutableStateOf("https://homeassistant.local:8123/api/webhook/tapnc") }
+    var selectedType by remember { mutableStateOf(initialType) }
+    var label by remember {
+        mutableStateOf(
+            if (initialType == ActionType.WAIT_DELAY) "Wait 5s" else "Smart Light Webhook"
+        )
+    }
+    var target by remember {
+        mutableStateOf(
+            if (initialType == ActionType.WAIT_DELAY) "" else "https://homeassistant.local:8123/api/webhook/tapnc"
+        )
+    }
     var method by remember { mutableStateOf("POST") }
     var payload by remember { mutableStateOf("{\"trigger\":\"nfc\"}") }
-    var valueText by remember { mutableStateOf("50") }
+    var valueText by remember { mutableStateOf(if (initialType == ActionType.WAIT_DELAY) "5" else "50") }
     val inputColors = tapFlowInputColors()
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        title = { Text("Add Automation Step") },
+        title = { Text(if (selectedType == ActionType.WAIT_DELAY) "Add Wait Delay" else "Add Automation Step") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
                         ActionType.WEBHOOK,
+                        ActionType.WAIT_DELAY,
                         ActionType.GOOGLE_HOME,
                         ActionType.DEVICE_VOLUME,
                         ActionType.DEVICE_DND,
@@ -1295,6 +1482,11 @@ private fun AddActionStepDialog(
                                             ActionType.WEBHOOK -> {
                                                 label = "Smart Webhook"
                                                 target = "https://homeassistant.local:8123/api/webhook/tapnc"
+                                            }
+                                            ActionType.WAIT_DELAY -> {
+                                                label = "Wait 5s"
+                                                target = ""
+                                                valueText = "5"
                                             }
                                             ActionType.DEVICE_VOLUME -> {
                                                 label = "Media Volume"
@@ -1321,7 +1513,12 @@ private fun AddActionStepDialog(
                                             }
                                         }
                                     },
-                                    label = { Text(type.shortCode.uppercase(), style = MaterialTheme.typography.labelSmall) },
+                                    label = {
+                                        Text(
+                                            if (type == ActionType.WAIT_DELAY) "WAIT" else type.shortCode.uppercase(),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    },
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -1411,7 +1608,28 @@ private fun AddActionStepDialog(
                     }
                 }
 
-                if (selectedType in listOf(ActionType.DEVICE_VOLUME, ActionType.DEVICE_DND, ActionType.DEVICE_TIMER)) {
+                if (selectedType == ActionType.WAIT_DELAY) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(2, 5, 10, 30, 60).forEach { secs ->
+                            FilterChip(
+                                selected = valueText == secs.toString(),
+                                onClick = {
+                                    valueText = secs.toString()
+                                    label = "Wait ${secs}s"
+                                },
+                                label = { Text("${secs}s", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("wait_preset_${secs}s")
+                            )
+                        }
+                    }
+                }
+
+                if (selectedType in listOf(ActionType.DEVICE_VOLUME, ActionType.DEVICE_DND, ActionType.DEVICE_TIMER, ActionType.WAIT_DELAY)) {
                     OutlinedTextField(
                         value = valueText,
                         onValueChange = { valueText = it.filter { ch -> ch.isDigit() } },
@@ -1420,6 +1638,7 @@ private fun AddActionStepDialog(
                                 when (selectedType) {
                                     ActionType.DEVICE_VOLUME -> "Volume % (0-100)"
                                     ActionType.DEVICE_DND -> "1 = Enable DND, 0 = Disable"
+                                    ActionType.WAIT_DELAY -> "Pause Seconds (1-300)"
                                     else -> "Duration (Seconds)"
                                 }
                             )
@@ -1427,7 +1646,9 @@ private fun AddActionStepDialog(
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         colors = inputColors,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("action_step_value_input")
                     )
                 }
             }
@@ -1435,14 +1656,18 @@ private fun AddActionStepDialog(
         confirmButton = {
             Button(
                 onClick = {
+                    val rawVal = valueText.toLongOrNull() ?: if (selectedType == ActionType.WAIT_DELAY) 5L else 0L
+                    val safeVal = if (selectedType == ActionType.WAIT_DELAY) rawVal.coerceIn(1L, 300L) else rawVal
                     onAdd(
                         RoutineActionData(
                             type = selectedType.name,
-                            label = label.trim().ifBlank { selectedType.displayLabel },
-                            target = target.trim(),
+                            label = label.trim().ifBlank {
+                                if (selectedType == ActionType.WAIT_DELAY) "Wait ${safeVal}s" else selectedType.displayLabel
+                            },
+                            target = if (selectedType == ActionType.WAIT_DELAY) "" else target.trim(),
                             method = method.trim().ifBlank { "POST" },
                             payload = payload.trim(),
-                            valueInt = valueText.toLongOrNull() ?: 0L
+                            valueInt = safeVal
                         )
                     )
                 },

@@ -1,5 +1,6 @@
 package com.example.automation
 
+import android.content.Context
 import android.util.Base64
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
@@ -14,6 +15,7 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -156,11 +158,16 @@ object TapoLanController {
         }
 
     /**
-     * Executes a `tapo://<local-ip>/<toggle|on|off>` URI directly over local Wi-Fi using KLAP.
+     * Executes a `tapo://<local-ip>/<toggle|on|off>[?bri=1..100&ct=2500..6500]` URI directly over
+     * local Wi-Fi using KLAP. Automatically retries once on sleeping bulbs and recovers from router
+     * DHCP IP changes using UDP 20002 discovery + [LanDeviceIpCache].
      */
     suspend fun executeTapoUri(
         rawUri: String,
-        credentials: TapoCredentials?
+        credentials: TapoCredentials?,
+        expectedLabelHint: String? = null,
+        context: Context? = null,
+        onProgress: ((String) -> Unit)? = null
     ): TapoCommandResult = withContext(Dispatchers.IO) {
         if (credentials == null || credentials.email.isBlank() || credentials.password.isBlank()) {
             return@withContext TapoCommandResult(
@@ -169,31 +176,136 @@ object TapoLanController {
             )
         }
 
-        val cleaned = rawUri.trim().removePrefix("tapo://").removePrefix("TAPO://")
-        val hostPart = cleaned.substringBefore("/").substringBefore(":").trim()
-        val actionPart = cleaned.substringAfter("/", "toggle").substringBefore("?").lowercase()
+        val parsed = try {
+            URI(rawUri.trim())
+        } catch (e: Exception) {
+            return@withContext TapoCommandResult(false, "Invalid tapo:// URI: ${e.message}")
+        }
+        if (!parsed.rawUserInfo.isNullOrEmpty()) {
+            DebugLogStore.security("Blocked Tapo URI containing embedded credentials")
+            return@withContext TapoCommandResult(false, "Embedded credentials in tapo:// URI are not allowed.")
+        }
 
-        if (!isPrivateIpv4(hostPart)) {
+        val originalHost = parsed.host?.trim().orEmpty()
+        if (!isPrivateIpv4(originalHost)) {
             return@withContext TapoCommandResult(
                 succeeded = false,
                 message = "Tapo target must be a local Wi-Fi IPv4 address (e.g. tapo://192.168.1.45/toggle)"
             )
         }
 
-        val session = establishKlapSession(hostPart, credentials)
-            ?: return@withContext TapoCommandResult(
-                succeeded = false,
-                message = "Tapo login failed at $hostPart — verify your TP-Link email & password, ensure you're on home Wi-Fi, and in the Tapo app enable Me → Third-Party Services → Third-Party Compatibility."
+        val actionPart = parsed.path?.trim('/')?.lowercase().orEmpty().ifBlank { "toggle" }
+        val (brightnessPct, colorTempKelvin) = LanDeviceIpCache.parseLightTuningParams(parsed.rawQuery)
+        val cached = LanDeviceIpCache.load(context, "tapo", originalHost)
+
+        // 1. Try cached remapped IP first if router previously reassigned DHCP
+        val cachedRemapIp = cached?.remappedIp?.takeIf { it != originalHost && isPrivateIpv4(it) }
+        if (cachedRemapIp != null) {
+            val cachedAttempt = executeTapoOnHost(
+                host = cachedRemapIp,
+                credentials = credentials,
+                actionPart = actionPart,
+                brightnessPct = brightnessPct,
+                colorTempKelvin = colorTempKelvin,
+                retryOnSleep = true,
+                onProgress = onProgress
+            )
+            if (cachedAttempt.result.succeeded) {
+                LanDeviceIpCache.save(context, "tapo", originalHost, cachedRemapIp, cachedAttempt.alias, cachedAttempt.model)
+                return@withContext cachedAttempt.result
+            }
+        }
+
+        // 2. Try the original IP written on the tag (with sleeping-bulb wake-up retry)
+        val primaryAttempt = executeTapoOnHost(
+            host = originalHost,
+            credentials = credentials,
+            actionPart = actionPart,
+            brightnessPct = brightnessPct,
+            colorTempKelvin = colorTempKelvin,
+            retryOnSleep = true,
+            onProgress = onProgress
+        )
+        if (primaryAttempt.result.succeeded) {
+            LanDeviceIpCache.save(context, "tapo", originalHost, originalHost, primaryAttempt.alias, primaryAttempt.model)
+            return@withContext primaryAttempt.result
+        }
+
+        // 3. Auto-recover DHCP IP via UDP 20002 scan when the host was unreachable (skip if auth mismatch)
+        if (!primaryAttempt.authMismatch) {
+            onProgress?.invoke("Tapo IP changed — scanning Wi-Fi…")
+            val discovered = runCatching { discoverDevices(timeoutMs = 1500L) }.getOrDefault(emptyList())
+            val matched = findBestMatchingTapoDevice(
+                discovered = discovered,
+                expectedModelOrLabelHint = expectedLabelHint,
+                knownModel = cached?.model,
+                excludeIp = originalHost
+            )
+            if (matched != null && isPrivateIpv4(matched.ip)) {
+                DebugLogStore.i(LogCategory.EXECUTOR, "Auto-recovered Tapo DHCP IP -> ${matched.ip} (${matched.model})")
+                val recovered = executeTapoOnHost(
+                    host = matched.ip,
+                    credentials = credentials,
+                    actionPart = actionPart,
+                    brightnessPct = brightnessPct,
+                    colorTempKelvin = colorTempKelvin,
+                    retryOnSleep = false,
+                    onProgress = onProgress
+                )
+                if (recovered.result.succeeded) {
+                    LanDeviceIpCache.save(context, "tapo", originalHost, matched.ip, recovered.alias, recovered.model ?: matched.model)
+                    return@withContext TapoCommandResult(
+                        succeeded = true,
+                        message = "${recovered.result.message} (auto-updated IP)"
+                    )
+                }
+            }
+        }
+
+        primaryAttempt.result
+    }
+
+    private data class TapoHostExecution(
+        val result: TapoCommandResult,
+        val alias: String? = null,
+        val model: String? = null,
+        val authMismatch: Boolean = false
+    )
+
+    private fun executeTapoOnHost(
+        host: String,
+        credentials: TapoCredentials,
+        actionPart: String,
+        brightnessPct: Int?,
+        colorTempKelvin: Int?,
+        retryOnSleep: Boolean,
+        onProgress: ((String) -> Unit)?
+    ): TapoHostExecution {
+        var sessionResult = establishKlapSessionDetailed(host, credentials)
+        if (sessionResult.session == null && !sessionResult.authMismatch && retryOnSleep) {
+            onProgress?.invoke("Waking Tapo bulb & retrying…")
+            DebugLogStore.d(LogCategory.EXECUTOR, "Tapo handshake1 initial failure at $host — retrying once")
+            sessionResult = establishKlapSessionDetailed(host, credentials)
+        }
+        val session = sessionResult.session
+            ?: return TapoHostExecution(
+                result = TapoCommandResult(
+                    succeeded = false,
+                    message = "Tapo login failed at $host — verify your TP-Link email & password, ensure you're on home Wi-Fi, and in the Tapo app enable Me → Third-Party Services → Third-Party Compatibility."
+                ),
+                authMismatch = sessionResult.authMismatch
             )
 
-        try {
+        return try {
             val infoResp = sendKlapRequest(session, """{"method":"get_device_info"}""")
             val infoJson = JSONObject(infoResp)
             val infoErr = infoJson.optInt("error_code", -1)
             if (infoErr != 0) {
-                return@withContext TapoCommandResult(
-                    succeeded = false,
-                    message = "Tapo device at $hostPart returned error_code=$infoErr on get_device_info"
+                return TapoHostExecution(
+                    result = TapoCommandResult(
+                        succeeded = false,
+                        message = "Tapo device at $host returned error_code=$infoErr on get_device_info"
+                    )
                 )
             }
             val resultObj = infoJson.optJSONObject("result")
@@ -208,27 +320,97 @@ object TapoLanController {
                 else -> !currentlyOn
             }
 
-            val setCmd = """{"method":"set_device_info","params":{"device_on":$targetOn}}"""
-            val setResp = sendKlapRequest(session, setCmd)
-            val setJson = JSONObject(setResp)
-            val setErr = setJson.optInt("error_code", -1)
+            val hasTuning = targetOn && (brightnessPct != null || colorTempKelvin != null)
+            val setCmd = buildTapoSetDeviceInfoJson(
+                targetOn = targetOn,
+                brightnessPct = if (hasTuning) brightnessPct else null,
+                colorTempKelvin = if (hasTuning) colorTempKelvin else null
+            )
+            var setResp = sendKlapRequest(session, setCmd)
+            var setErr = JSONObject(setResp).optInt("error_code", -1)
+            if (setErr != 0 && hasTuning) {
+                // Non-dimmable Tapo plug or non-CT bulb: retry with plain device_on.
+                setResp = sendKlapRequest(session, buildTapoSetDeviceInfoJson(targetOn = targetOn, brightnessPct = null, colorTempKelvin = null))
+                setErr = JSONObject(setResp).optInt("error_code", -1)
+            }
             if (setErr == 0) {
-                TapoCommandResult(
-                    succeeded = true,
-                    message = "Turned ${if (targetOn) "ON" else "OFF"} '$alias' ($model @ $hostPart)"
+                val tuningParts = buildList {
+                    if (hasTuning && brightnessPct != null) add("$brightnessPct%")
+                    if (hasTuning && colorTempKelvin != null) add("${colorTempKelvin}K")
+                }
+                val tuningSuffix = if (tuningParts.isNotEmpty()) " [${tuningParts.joinToString(", ")}]" else ""
+                TapoHostExecution(
+                    result = TapoCommandResult(
+                        succeeded = true,
+                        message = "Turned ${if (targetOn) "ON" else "OFF"} '$alias'$tuningSuffix ($model @ $host)"
+                    ),
+                    alias = alias,
+                    model = model
                 )
             } else {
-                TapoCommandResult(
-                    succeeded = false,
-                    message = "Tapo set_device_info failed on $hostPart (error_code=$setErr)"
+                TapoHostExecution(
+                    result = TapoCommandResult(
+                        succeeded = false,
+                        message = "Tapo set_device_info failed on $host (error_code=$setErr)"
+                    ),
+                    alias = alias,
+                    model = model
                 )
             }
         } catch (e: Exception) {
-            TapoCommandResult(
-                succeeded = false,
-                message = "Tapo local control error ($hostPart): ${e.localizedMessage ?: e::class.java.simpleName}"
+            TapoHostExecution(
+                result = TapoCommandResult(
+                    succeeded = false,
+                    message = "Tapo local control error ($host): ${e.localizedMessage ?: e::class.java.simpleName}"
+                )
             )
         }
+    }
+
+    internal fun buildTapoSetDeviceInfoJson(
+        targetOn: Boolean,
+        brightnessPct: Int? = null,
+        colorTempKelvin: Int? = null
+    ): String {
+        val fields = mutableListOf("\"device_on\":$targetOn")
+        if (targetOn) {
+            brightnessPct?.let { fields.add("\"brightness\":${it.coerceIn(1, 100)}") }
+            colorTempKelvin?.let { fields.add("\"color_temp\":${it.coerceIn(2500, 6500)}") }
+        }
+        return """{"method":"set_device_info","params":{${fields.joinToString(",")}}}"""
+    }
+
+    /**
+     * Pure matcher to locate a Tapo device after a router DHCP IP reassignment while rejecting
+     * non-private IPs and avoiding accidental collisions across multiple Tapo devices.
+     */
+    internal fun findBestMatchingTapoDevice(
+        discovered: List<TapoDiscoveredDevice>,
+        expectedModelOrLabelHint: String?,
+        knownModel: String? = null,
+        excludeIp: String? = null
+    ): TapoDiscoveredDevice? {
+        val validPrivate = discovered.filter {
+            isPrivateIpv4(it.ip) && (excludeIp == null || it.ip != excludeIp)
+        }
+        if (validPrivate.isEmpty()) return null
+
+        if (!knownModel.isNullOrBlank()) {
+            val exactModel = validPrivate.filter { it.model.equals(knownModel.trim(), ignoreCase = true) }
+            if (exactModel.size == 1) return exactModel.first()
+        }
+
+        val hint = expectedModelOrLabelHint?.let { LanDeviceIpCache.normalizeDeviceLabel(it) }.orEmpty()
+        if (hint.isNotBlank()) {
+            val modelMatches = validPrivate.filter { dev ->
+                val normModel = dev.model.trim().lowercase()
+                normModel.isNotBlank() && (hint.contains(normModel) || normModel.contains(hint))
+            }
+            if (modelMatches.size == 1) return modelMatches.first()
+        }
+
+        if (validPrivate.size == 1) return validPrivate.first()
+        return null
     }
 
     // --- Pure KLAP v2 / v1 Cryptographic Helpers (unit-tested) ---
@@ -311,7 +493,12 @@ object TapoLanController {
         }
     }
 
-    private fun establishKlapSession(ip: String, credentials: TapoCredentials): KlapSession? {
+    private data class KlapHandshakeOutcome(
+        val session: KlapSession? = null,
+        val authMismatch: Boolean = false
+    )
+
+    private fun establishKlapSessionDetailed(ip: String, credentials: TapoCredentials): KlapHandshakeOutcome {
         val localSeed = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val h1 = httpPostBinary("http://$ip/app/handshake1", localSeed, cookie = null)
         if (h1 == null || h1.statusCode != 200 || h1.body.size < 48 || h1.sessionCookie.isNullOrBlank()) {
@@ -319,7 +506,7 @@ object TapoLanController {
                 LogCategory.EXECUTOR,
                 "Tapo handshake1 failed at $ip (HTTP ${h1?.statusCode ?: "no response"})"
             )
-            return null
+            return KlapHandshakeOutcome(session = null, authMismatch = false)
         }
 
         val remoteSeed = h1.body.copyOfRange(0, 16)
@@ -356,7 +543,7 @@ object TapoLanController {
 
         if (matchedAuthHash == null) {
             DebugLogStore.w(LogCategory.EXECUTOR, "Tapo handshake1 challenge mismatch at $ip")
-            return null
+            return KlapHandshakeOutcome(session = null, authMismatch = true)
         }
 
         val clientHash = if (isV2) {
@@ -371,13 +558,16 @@ object TapoLanController {
                 LogCategory.EXECUTOR,
                 "Tapo handshake2 failed at $ip (HTTP ${h2?.statusCode ?: "no response"})"
             )
-            return null
+            return KlapHandshakeOutcome(session = null, authMismatch = false)
         }
 
-        return KlapSession(
-            ip = ip,
-            cookie = h1.sessionCookie,
-            cipher = KlapCipher(localSeed, remoteSeed, matchedAuthHash)
+        return KlapHandshakeOutcome(
+            session = KlapSession(
+                ip = ip,
+                cookie = h1.sessionCookie,
+                cipher = KlapCipher(localSeed, remoteSeed, matchedAuthHash)
+            ),
+            authMismatch = false
         )
     }
 

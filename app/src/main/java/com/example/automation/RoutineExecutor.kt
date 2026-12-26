@@ -7,14 +7,18 @@ import android.content.Intent
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.Settings
+import android.widget.Toast
 import com.example.data.ActionType
 import com.example.data.ExecutionStatus
 import com.example.data.RoutineActionData
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -63,11 +67,23 @@ class RoutineExecutor(private val context: Context) {
             .build()
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private fun showProgressToast(message: String) {
+        mainHandler.post {
+            runCatching {
+                Toast.makeText(context.applicationContext, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     suspend fun executeRoutine(
         routineName: String,
         actions: List<RoutineActionData>,
         routineId: String? = null,
-        tagUid: String? = null
+        tagUid: String? = null,
+        showRetryToasts: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
     ): RoutineExecutionReport {
         DebugLogStore.i(
             LogCategory.EXECUTOR,
@@ -87,17 +103,25 @@ class RoutineExecutor(private val context: Context) {
             )
         }
 
+        val progressDispatcher: ((String) -> Unit)? = if (showRetryToasts || onProgress != null) {
+            { msg ->
+                onProgress?.invoke(msg)
+                if (showRetryToasts) showProgressToast(msg)
+            }
+        } else null
+
         val results = mutableListOf<StepExecutionResult>()
         for (action in actions) {
             val start = System.currentTimeMillis()
             val stepResult = when (action.actionType()) {
                 ActionType.GOOGLE_HOME -> executeGoogleHomeLink(action, start)
-                ActionType.WEBHOOK -> executeWebhook(action, start)
+                ActionType.WEBHOOK -> executeWebhook(action, start, progressDispatcher)
                 ActionType.DEVICE_VOLUME -> executeVolumeAction(action, start)
                 ActionType.DEVICE_DND -> executeDndAction(action, start)
                 ActionType.DEVICE_SETTINGS -> executeSettingsPanel(action, start)
                 ActionType.DEVICE_APP -> executeLaunchApp(action, start)
                 ActionType.DEVICE_TIMER -> executeTimerAction(action, start)
+                ActionType.WAIT_DELAY -> executeDelayAction(action, start, progressDispatcher)
             }
             results.add(stepResult)
             if (stepResult.succeeded) {
@@ -444,20 +468,53 @@ class RoutineExecutor(private val context: Context) {
         }
     }
 
-    suspend fun executeSingleAction(action: RoutineActionData): StepExecutionResult {
+    suspend fun executeSingleAction(
+        action: RoutineActionData,
+        showRetryToasts: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
+    ): StepExecutionResult {
         val start = System.currentTimeMillis()
+        val progressDispatcher: ((String) -> Unit)? = if (showRetryToasts || onProgress != null) {
+            { msg ->
+                onProgress?.invoke(msg)
+                if (showRetryToasts) showProgressToast(msg)
+            }
+        } else null
         return when (action.actionType()) {
             ActionType.GOOGLE_HOME -> executeGoogleHomeLink(action, start)
-            ActionType.WEBHOOK -> executeWebhook(action, start)
+            ActionType.WEBHOOK -> executeWebhook(action, start, progressDispatcher)
             ActionType.DEVICE_VOLUME -> executeVolumeAction(action, start)
             ActionType.DEVICE_DND -> executeDndAction(action, start)
             ActionType.DEVICE_SETTINGS -> executeSettingsPanel(action, start)
             ActionType.DEVICE_APP -> executeLaunchApp(action, start)
             ActionType.DEVICE_TIMER -> executeTimerAction(action, start)
+            ActionType.WAIT_DELAY -> executeDelayAction(action, start, progressDispatcher)
         }
     }
 
-    private suspend fun executeWebhook(action: RoutineActionData, startMs: Long): StepExecutionResult =
+    private suspend fun executeDelayAction(
+        action: RoutineActionData,
+        startMs: Long,
+        onProgress: ((String) -> Unit)?
+    ): StepExecutionResult {
+        val seconds = action.valueInt.toInt().coerceIn(1, 300)
+        if (seconds >= 5) {
+            onProgress?.invoke("Waiting ${seconds}s before next step…")
+        }
+        delay(seconds * 1000L)
+        return StepExecutionResult(
+            action = action,
+            succeeded = true,
+            message = "Waited ${seconds}s",
+            latencyMs = System.currentTimeMillis() - startMs
+        )
+    }
+
+    private suspend fun executeWebhook(
+        action: RoutineActionData,
+        startMs: Long,
+        onProgress: ((String) -> Unit)? = null
+    ): StepExecutionResult =
         withContext(Dispatchers.IO) {
             val url = action.target.trim()
             if (url.startsWith("kasa://", ignoreCase = true)) {
@@ -465,7 +522,8 @@ class RoutineExecutor(private val context: Context) {
                     rawUri = url,
                     expectedAliasHint = action.label,
                     context = context,
-                    tapoCredentials = tapoCredentialStore.loadCredentials()
+                    tapoCredentials = tapoCredentialStore.loadCredentials(),
+                    onProgress = onProgress
                 )
                 return@withContext StepExecutionResult(
                     action = action,
@@ -475,7 +533,13 @@ class RoutineExecutor(private val context: Context) {
                 )
             }
             if (url.startsWith("tapo://", ignoreCase = true)) {
-                val tapoRes = TapoLanController.executeTapoUri(url, tapoCredentialStore.loadCredentials())
+                val tapoRes = TapoLanController.executeTapoUri(
+                    rawUri = url,
+                    credentials = tapoCredentialStore.loadCredentials(),
+                    expectedLabelHint = action.label,
+                    context = context,
+                    onProgress = onProgress
+                )
                 return@withContext StepExecutionResult(
                     action = action,
                     succeeded = tapoRes.succeeded,
@@ -529,7 +593,12 @@ class RoutineExecutor(private val context: Context) {
                 )
             }
             if (url.startsWith("roku://", ignoreCase = true)) {
-                val res = RokuEcpController.executeRokuUri(url)
+                val res = RokuEcpController.executeRokuUri(
+                    rawUri = url,
+                    expectedNameHint = action.label,
+                    context = context,
+                    onProgress = onProgress
+                )
                 return@withContext StepExecutionResult(
                     action = action,
                     succeeded = res.succeeded,
@@ -538,7 +607,12 @@ class RoutineExecutor(private val context: Context) {
                 )
             }
             if (url.startsWith("sonos://", ignoreCase = true)) {
-                val res = SonosLanController.executeSonosUri(url)
+                val res = SonosLanController.executeSonosUri(
+                    rawUri = url,
+                    expectedRoomHint = action.label,
+                    context = context,
+                    onProgress = onProgress
+                )
                 return@withContext StepExecutionResult(
                     action = action,
                     succeeded = res.succeeded,

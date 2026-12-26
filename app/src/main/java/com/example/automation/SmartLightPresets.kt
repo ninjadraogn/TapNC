@@ -290,29 +290,55 @@ data class BuiltPresetPair(
  */
 object SmartLightPresetBuilder {
 
+    internal fun appendLightTuningQuery(
+        baseUri: String,
+        brightnessPercent: Int?,
+        colorTempKelvin: Int?
+    ): String {
+        val params = buildList {
+            brightnessPercent?.let { add("bri=${it.coerceIn(1, 100)}") }
+            colorTempKelvin?.let { add("ct=${it.coerceIn(2500, 6500)}") }
+        }
+        if (params.isEmpty()) return baseUri
+        val sep = if (baseUri.contains('?')) '&' else '?'
+        return "$baseUri$sep${params.joinToString("&")}"
+    }
+
     fun buildKasa(
         label: String,
         deviceIp: String,
         variant: LightActionVariant,
-        includeOppositePair: Boolean
+        includeOppositePair: Boolean,
+        brightnessPercent: Int? = null,
+        colorTempKelvin: Int? = null
     ): BuiltPresetPair {
         val cleanIp = stripHostOnly(deviceIp, "kasa://")
         val cmd = variantToCmd(variant)
         val cleanLabel = label.trim().ifBlank { "Kasa Light" }
+        val primaryTarget = if (variant == LightActionVariant.OFF) {
+            "kasa://$cleanIp/$cmd"
+        } else {
+            appendLightTuningQuery("kasa://$cleanIp/$cmd", brightnessPercent, colorTempKelvin)
+        }
         val primary = RoutineActionData(
             type = ActionType.WEBHOOK.name,
             label = if (variant == LightActionVariant.TOGGLE) cleanLabel.take(32) else "$cleanLabel ${variant.label}".take(32),
-            target = "kasa://$cleanIp/$cmd",
+            target = primaryTarget,
             method = "POST",
             payload = ""
         )
         val secondary = if (includeOppositePair && variant != LightActionVariant.TOGGLE) {
             val oppCmd = if (variant == LightActionVariant.OFF) "on" else "off"
             val oppLabel = if (variant == LightActionVariant.OFF) "On" else "Off"
+            val secTarget = if (oppCmd == "on") {
+                appendLightTuningQuery("kasa://$cleanIp/$oppCmd", brightnessPercent, colorTempKelvin)
+            } else {
+                "kasa://$cleanIp/$oppCmd"
+            }
             RoutineActionData(
                 type = ActionType.WEBHOOK.name,
                 label = "$cleanLabel $oppLabel".take(32),
-                target = "kasa://$cleanIp/$oppCmd",
+                target = secTarget,
                 method = "POST",
                 payload = ""
             )
@@ -324,25 +350,37 @@ object SmartLightPresetBuilder {
         label: String,
         deviceIp: String,
         variant: LightActionVariant,
-        includeOppositePair: Boolean
+        includeOppositePair: Boolean,
+        brightnessPercent: Int? = null,
+        colorTempKelvin: Int? = null
     ): BuiltPresetPair {
         val cleanIp = stripHostOnly(deviceIp, "tapo://")
         val cmd = variantToCmd(variant)
         val cleanLabel = label.trim().ifBlank { "Tapo Light" }
+        val primaryTarget = if (variant == LightActionVariant.OFF) {
+            "tapo://$cleanIp/$cmd"
+        } else {
+            appendLightTuningQuery("tapo://$cleanIp/$cmd", brightnessPercent, colorTempKelvin)
+        }
         val primary = RoutineActionData(
             type = ActionType.WEBHOOK.name,
             label = if (variant == LightActionVariant.TOGGLE) cleanLabel.take(32) else "$cleanLabel ${variant.label}".take(32),
-            target = "tapo://$cleanIp/$cmd",
+            target = primaryTarget,
             method = "POST",
             payload = ""
         )
         val secondary = if (includeOppositePair && variant != LightActionVariant.TOGGLE) {
             val oppCmd = if (variant == LightActionVariant.OFF) "on" else "off"
             val oppLabel = if (variant == LightActionVariant.OFF) "On" else "Off"
+            val secTarget = if (oppCmd == "on") {
+                appendLightTuningQuery("tapo://$cleanIp/$oppCmd", brightnessPercent, colorTempKelvin)
+            } else {
+                "tapo://$cleanIp/$oppCmd"
+            }
             RoutineActionData(
                 type = ActionType.WEBHOOK.name,
                 label = "$cleanLabel $oppLabel".take(32),
-                target = "tapo://$cleanIp/$oppCmd",
+                target = secTarget,
                 method = "POST",
                 payload = ""
             )
@@ -354,7 +392,9 @@ object SmartLightPresetBuilder {
         label: String,
         entityId: String,
         variant: LightActionVariant,
-        includeOppositePair: Boolean
+        includeOppositePair: Boolean,
+        brightnessPercent: Int? = null,
+        colorTempKelvin: Int? = null
     ): BuiltPresetPair {
         val cleanEntity = entityId.trim().lowercase().ifBlank { "light.bedroom" }
         val domain = cleanEntity.substringBefore('.', "homeassistant")
@@ -390,10 +430,16 @@ object SmartLightPresetBuilder {
             }
         }
         val cleanLabel = label.trim().ifBlank { "HA $cleanEntity" }
+        val basePrimaryUri = "ha://call/$domain/$service?entity=$cleanEntity"
+        val primaryUri = if (domain == "light" && service == "turn_on") {
+            appendLightTuningQuery(basePrimaryUri, brightnessPercent, colorTempKelvin)
+        } else {
+            basePrimaryUri
+        }
         val primary = RoutineActionData(
             type = ActionType.WEBHOOK.name,
             label = cleanLabel.take(32),
-            target = "ha://call/$domain/$service?entity=$cleanEntity",
+            target = primaryUri,
             method = "POST",
             payload = ""
         )
@@ -404,10 +450,16 @@ object SmartLightPresetBuilder {
                 "vacuum" -> if (service == "start") "return_to_base" to "Dock" else "start" to "Start"
                 else -> if (variant == LightActionVariant.OFF) "turn_on" to "On" else "turn_off" to "Off"
             }
+            val baseOppUri = "ha://call/$domain/$oppService?entity=$cleanEntity"
+            val oppUri = if (domain == "light" && oppService == "turn_on") {
+                appendLightTuningQuery(baseOppUri, brightnessPercent, colorTempKelvin)
+            } else {
+                baseOppUri
+            }
             RoutineActionData(
                 type = ActionType.WEBHOOK.name,
                 label = "$cleanLabel $oppLabel".take(32),
-                target = "ha://call/$domain/$oppService?entity=$cleanEntity",
+                target = oppUri,
                 method = "POST",
                 payload = ""
             )

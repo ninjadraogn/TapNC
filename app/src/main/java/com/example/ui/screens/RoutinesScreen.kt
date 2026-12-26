@@ -29,11 +29,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AddToHomeScreen
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Desk
+import androidx.compose.material.icons.rounded.DevicesOther
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
@@ -43,7 +47,10 @@ import androidx.compose.material.icons.rounded.Nfc
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -55,6 +62,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -84,6 +92,7 @@ import com.example.ui.CloudListState
 import com.example.ui.components.ConsoleCard
 import com.example.ui.components.HelpInfoButton
 import com.example.ui.components.NfcHardwareStatus
+import com.example.ui.components.tapFlowInputColors
 import com.example.ui.theme.AmbientViolet
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
@@ -101,16 +110,48 @@ fun RoutinesScreen(
     onRunRoutine: (RoutineDocument) -> Unit,
     onWriteRoutineToTag: (RoutineDocument) -> Unit,
     onDeleteRoutine: (String) -> Unit,
-    onCreateNewRoutine: () -> Unit
+    onCreateNewRoutine: () -> Unit,
+    quickTileRoutineId: String? = null,
+    favoriteRoutineIds: Set<String> = emptySet(),
+    savedDeviceCount: Int = 0,
+    onToggleFavorite: (RoutineDocument) -> Unit = {},
+    onOpenSavedDevices: () -> Unit = {},
+    onToggleQuickTile: (RoutineDocument) -> Unit = {},
+    onPinRoutineShortcut: (RoutineDocument) -> Unit = {}
 ) {
     var selectedRoom by remember { mutableStateOf("All") }
+    var searchQuery by remember { mutableStateOf("") }
+    val inputColors = tapFlowInputColors()
 
     val routines = (routinesState as? CloudListState.Success)?.items.orEmpty()
-    val rooms = remember(routines) {
-        listOf("All") + routines.map { it.room }.distinct().sorted()
+    val hasFavorites = remember(routines, favoriteRoutineIds) {
+        routines.any { it.id in favoriteRoutineIds }
     }
-    val filteredRoutines = remember(routines, selectedRoom) {
-        if (selectedRoom == "All") routines else routines.filter { it.room == selectedRoom }
+    val rooms = remember(routines, hasFavorites) {
+        buildList {
+            add("All")
+            if (hasFavorites) add("Favorites")
+            addAll(routines.map { it.room }.distinct().sorted())
+        }
+    }
+    val effectiveRoom = if (selectedRoom == "Favorites" && !hasFavorites) "All" else selectedRoom
+    val filteredRoutines = remember(routines, effectiveRoom, searchQuery, favoriteRoutineIds) {
+        val byRoom = when (effectiveRoom) {
+            "All" -> routines
+            "Favorites" -> routines.filter { it.id in favoriteRoutineIds }
+            else -> routines.filter { it.room == effectiveRoom }
+        }
+        val query = searchQuery.trim().lowercase()
+        val byQuery = if (query.isEmpty()) {
+            byRoom
+        } else {
+            byRoom.filter {
+                it.name.lowercase().contains(query) ||
+                    it.room.lowercase().contains(query) ||
+                    it.description.lowercase().contains(query)
+            }
+        }
+        byQuery.sortedByDescending { it.id in favoriteRoutineIds }
     }
 
     LazyColumn(
@@ -176,17 +217,85 @@ fun RoutinesScreen(
             }
         }
 
-        // 3. Sleek Room Filter Pills
-        if (rooms.size > 1) {
+        // 3. Quick Search Bar (when 2+ scenes) + Filter & Saved Devices Pills
+        if (routines.size >= 2) {
             item {
-                Row(
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search scenes or rooms...") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                modifier = Modifier.testTag("routines_search_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear search",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = inputColors,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .testTag("routines_search_input")
+                )
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onOpenSavedDevices() }
+                        .testTag("home_open_saved_devices_pill")
                 ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DevicesOther,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (savedDeviceCount > 0) "My Devices ($savedDeviceCount)" else "My Devices",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+
+                if (rooms.size > 1) {
                     rooms.forEach { room ->
                         val active = selectedRoom == room
+                        val isFavPill = room == "Favorites"
                         Surface(
                             shape = RoundedCornerShape(50),
                             color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainer,
@@ -195,15 +304,30 @@ fun RoutinesScreen(
                                 if (active) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.08f)
                             ),
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .clip(RoundedCornerShape(50))
                                 .clickable { selectedRoom = room }
+                                .testTag("room_filter_${room.lowercase().replace(" ", "_")}")
                         ) {
-                            Text(
-                                text = room,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (isFavPill) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Star,
+                                        contentDescription = null,
+                                        tint = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                }
+                                Text(
+                                    text = room,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -300,8 +424,13 @@ fun RoutinesScreen(
                         RoutineSceneCard(
                             routine = routine,
                             isExecuting = isExecuting,
+                            isFavorite = routine.id in favoriteRoutineIds,
+                            isQuickTilePinned = quickTileRoutineId == routine.id,
                             onRun = { onRunRoutine(routine) },
                             onWriteTag = { onWriteRoutineToTag(routine) },
+                            onToggleFavorite = { onToggleFavorite(routine) },
+                            onToggleQuickTile = { onToggleQuickTile(routine) },
+                            onPinShortcut = { onPinRoutineShortcut(routine) },
                             onDelete = { onDeleteRoutine(routine.id) }
                         )
                     }
@@ -634,8 +763,13 @@ private fun SmartHomeHeroCard(
 private fun RoutineSceneCard(
     routine: RoutineDocument,
     isExecuting: Boolean,
+    isFavorite: Boolean = false,
+    isQuickTilePinned: Boolean = false,
     onRun: () -> Unit,
     onWriteTag: () -> Unit,
+    onToggleFavorite: () -> Unit = {},
+    onToggleQuickTile: () -> Unit = {},
+    onPinShortcut: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     val actions = remember(routine.actions) { routine.parsedActions() }
@@ -708,7 +842,37 @@ private fun RoutineSceneCard(
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                         )
                     }
+                    if (isQuickTilePinned) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = "TILE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
+            }
+
+            IconButton(
+                onClick = onToggleFavorite,
+                modifier = Modifier.testTag("favorite_routine_${routine.id}")
+            ) {
+                Icon(
+                    imageVector = if (isFavorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                    contentDescription = if (isFavorite) {
+                        "Remove ${routine.name} from favorites"
+                    } else {
+                        "Add ${routine.name} to favorites"
+                    },
+                    tint = if (isFavorite) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                    modifier = Modifier.size(21.dp)
+                )
             }
 
             IconButton(
@@ -779,6 +943,34 @@ private fun RoutineSceneCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Write Tag", style = MaterialTheme.typography.labelLarge)
+            }
+
+            IconButton(
+                onClick = onPinShortcut,
+                modifier = Modifier.testTag("pin_shortcut_routine_${routine.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AddToHomeScreen,
+                    contentDescription = "Add ${routine.name} to Home screen",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            IconButton(
+                onClick = onToggleQuickTile,
+                modifier = Modifier.testTag("quick_tile_routine_${routine.id}")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Dashboard,
+                    contentDescription = if (isQuickTilePinned) {
+                        "Unpin ${routine.name} from Quick Settings tile"
+                    } else {
+                        "Pin ${routine.name} to Quick Settings tile"
+                    },
+                    tint = if (isQuickTilePinned) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }

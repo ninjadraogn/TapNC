@@ -65,6 +65,42 @@
                 <data android:mimeType="application/vnd.tapflow.routine+json" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".RoutineShortcutActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.TapFlow.TransparentNfc">
+            <intent-filter>
+                <action android:name="com.aistudio.tapflow.qkznvx.action.RUN_ROUTINE_SHORTCUT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".TapNcQuickTileService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".TapNcScenesWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_scenes_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/tapnc_scenes_widget_info" />
+        </receiver>
     </application>
 
 </manifest>

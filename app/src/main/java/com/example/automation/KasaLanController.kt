@@ -142,15 +142,17 @@ object KasaLanController {
         }
 
     /**
-     * Executes a `kasa://<ip>/<off|on|toggle>` command directly against a local TP-Link Kasa device.
-     * Automatically recovers when the router reassigns the bulb's DHCP IP (via local UDP discovery +
-     * on-device IP remap cache) or when newer Kasa firmware moves from port 9999 to KLAP port 80.
+     * Executes a `kasa://<ip>/<off|on|toggle>[?bri=1..100&ct=2500..6500]` command directly against a
+     * local TP-Link Kasa device. Automatically recovers when the router reassigns the bulb's DHCP IP
+     * (via local UDP discovery + on-device IP remap cache) or when newer Kasa firmware moves from
+     * port 9999 to KLAP port 80.
      */
     suspend fun executeKasaUri(
         rawUri: String,
         expectedAliasHint: String? = null,
         context: Context? = null,
-        tapoCredentials: TapoCredentials? = null
+        tapoCredentials: TapoCredentials? = null,
+        onProgress: ((String) -> Unit)? = null
     ): KasaCommandResult = withContext(Dispatchers.IO) {
         val parsed = try {
             URI(rawUri.trim())
@@ -175,6 +177,7 @@ object KasaLanController {
         }
 
         val actionSegment = parsed.path?.trim('/')?.lowercase().orEmpty().ifBlank { "toggle" }
+        val (brightnessPct, colorTempKelvin) = LanDeviceIpCache.parseLightTuningParams(parsed.rawQuery)
         val port = KASA_PORT
         val cachedEntry = loadCachedHostMeta(context, originalHost)
 
@@ -184,7 +187,14 @@ object KasaLanController {
         }
         if (cachedRemapIp != null) {
             val remappedAttempt = runCatching {
-                executeDirectKasaCommand(cachedRemapIp, port, actionSegment)
+                executeDirectKasaCommand(
+                    host = cachedRemapIp,
+                    port = port,
+                    actionSegment = actionSegment,
+                    brightnessPct = brightnessPct,
+                    colorTempKelvin = colorTempKelvin,
+                    onProgress = onProgress
+                )
             }
             val remappedResult = remappedAttempt.getOrNull()
             if (remappedResult != null && remappedResult.result.succeeded) {
@@ -195,7 +205,14 @@ object KasaLanController {
 
         // 2. Try the original IP written on the NFC tag
         val primaryError = try {
-            val direct = executeDirectKasaCommand(originalHost, port, actionSegment)
+            val direct = executeDirectKasaCommand(
+                host = originalHost,
+                port = port,
+                actionSegment = actionSegment,
+                brightnessPct = brightnessPct,
+                colorTempKelvin = colorTempKelvin,
+                onProgress = onProgress
+            )
             if (direct.result.succeeded) {
                 saveCachedHostMeta(context, originalHost, originalHost, direct.device)
             }
@@ -206,6 +223,7 @@ object KasaLanController {
 
         // 3. Auto-recovery: scan local Wi-Fi UDP 9999 for DHCP IP change so physical NFC stickers keep working!
         val isConnRefused = primaryError.message?.contains("ECONNREFUSED", ignoreCase = true) == true
+        onProgress?.invoke("Kasa IP changed — scanning Wi-Fi…")
         val discovered = runCatching { discoverDevices(timeoutMs = 1500L) }.getOrDefault(emptyList())
         val matched = findBestMatchingDevice(
             discovered = discovered,
@@ -220,7 +238,14 @@ object KasaLanController {
                 "Auto-recovered Kasa DHCP IP change for '${matched.alias}' (${matched.model}) -> ${matched.ip}"
             )
             try {
-                val recovered = executeDirectKasaCommand(matched.ip, port, actionSegment)
+                val recovered = executeDirectKasaCommand(
+                    host = matched.ip,
+                    port = port,
+                    actionSegment = actionSegment,
+                    brightnessPct = brightnessPct,
+                    colorTempKelvin = colorTempKelvin,
+                    onProgress = onProgress
+                )
                 if (recovered.result.succeeded) {
                     saveCachedHostMeta(context, originalHost, matched.ip, recovered.device ?: matched)
                     return@withContext KasaCommandResult(
@@ -240,9 +265,16 @@ object KasaLanController {
 
         // 4. If port 9999 was actively refused, check whether the bulb upgraded to TP-Link KLAP (port 80)
         if (isConnRefused) {
+            val querySuffix = parsed.rawQuery?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
             if (tapoCredentials != null) {
                 DebugLogStore.i(LogCategory.EXECUTOR, "Trying TP-Link KLAP fallback on $originalHost after port 9999 refusal")
-                val klapRes = TapoLanController.executeTapoUri("tapo://$originalHost/$actionSegment", tapoCredentials)
+                val klapRes = TapoLanController.executeTapoUri(
+                    rawUri = "tapo://$originalHost/$actionSegment$querySuffix",
+                    credentials = tapoCredentials,
+                    expectedLabelHint = expectedAliasHint,
+                    context = context,
+                    onProgress = onProgress
+                )
                 if (klapRes.succeeded) {
                     return@withContext KasaCommandResult(true, "${klapRes.message} (KLAP fallback)")
                 }
@@ -281,9 +313,12 @@ object KasaLanController {
     private fun executeDirectKasaCommand(
         host: String,
         port: Int,
-        actionSegment: String
+        actionSegment: String,
+        brightnessPct: Int? = null,
+        colorTempKelvin: Int? = null,
+        onProgress: ((String) -> Unit)? = null
     ): DirectKasaExecution {
-        val sysInfoRaw = sendCommand(host, port, CMD_GET_SYSINFO)
+        val sysInfoRaw = sendCommand(host, port, CMD_GET_SYSINFO, onProgress)
         val device = parseSysInfoDevice(host, sysInfoRaw)
         val isBulb = device?.isBulb ?: true
         val currentOn = device?.isOn
@@ -297,14 +332,22 @@ object KasaLanController {
         }
 
         val onOffInt = if (desiredOn) 1 else 0
-        val cmdJson = if (isBulb) {
-            """{"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{"on_off":$onOffInt,"transition_period":250}}}"""
-        } else {
-            """{"system":{"set_relay_state":{"state":$onOffInt}}}"""
-        }
+        val hasTuning = isBulb && desiredOn && (brightnessPct != null || colorTempKelvin != null)
+        val cmdJson = buildKasaTransitionJson(
+            isBulb = isBulb,
+            desiredOn = desiredOn,
+            brightnessPct = if (hasTuning) brightnessPct else null,
+            colorTempKelvin = if (hasTuning) colorTempKelvin else null
+        )
 
-        val respRaw = sendCommand(host, port, cmdJson)
-        val errCode = extractErrorCode(respRaw)
+        var respRaw = sendCommand(host, port, cmdJson, onProgress)
+        var errCode = extractErrorCode(respRaw)
+        // If a non-tunable bulb rejected color_temp/brightness, cleanly fall back to plain on_off.
+        if (errCode != 0 && hasTuning) {
+            val fallbackJson = buildKasaTransitionJson(isBulb = true, desiredOn = desiredOn, brightnessPct = null, colorTempKelvin = null)
+            respRaw = sendCommand(host, port, fallbackJson, onProgress)
+            errCode = extractErrorCode(respRaw)
+        }
         if (errCode != 0) {
             return DirectKasaExecution(
                 result = KasaCommandResult(
@@ -316,14 +359,44 @@ object KasaLanController {
         }
 
         val stateWord = if (desiredOn) "ON" else "OFF"
+        val tuningParts = buildList {
+            if (hasTuning && brightnessPct != null) add("$brightnessPct%")
+            if (hasTuning && colorTempKelvin != null) add("${colorTempKelvin}K")
+        }
+        val tuningSuffix = if (tuningParts.isNotEmpty()) " [${tuningParts.joinToString(", ")}]" else ""
         val modelSuffix = device?.model?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
         return DirectKasaExecution(
             result = KasaCommandResult(
                 succeeded = true,
-                message = "Turned $stateWord '$displayName'$modelSuffix via local Wi-Fi"
+                message = "Turned $stateWord '$displayName'$tuningSuffix$modelSuffix via local Wi-Fi"
             ),
             device = device
         )
+    }
+
+    internal fun buildKasaTransitionJson(
+        isBulb: Boolean,
+        desiredOn: Boolean,
+        brightnessPct: Int? = null,
+        colorTempKelvin: Int? = null
+    ): String {
+        val onOffInt = if (desiredOn) 1 else 0
+        if (!isBulb) {
+            return """{"system":{"set_relay_state":{"state":$onOffInt}}}"""
+        }
+        val fields = mutableListOf(
+            "\"on_off\":$onOffInt",
+            "\"transition_period\":250"
+        )
+        if (desiredOn) {
+            brightnessPct?.let { fields.add("\"brightness\":${it.coerceIn(1, 100)}") }
+            colorTempKelvin?.let {
+                fields.add("\"color_temp\":${it.coerceIn(2500, 6500)}")
+                fields.add("\"hue\":0")
+                fields.add("\"saturation\":0")
+            }
+        }
+        return """{"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{${fields.joinToString(",")}}}}"""
     }
 
     private data class CachedKasaHostMeta(
@@ -415,7 +488,12 @@ object KasaLanController {
      * sleeping Wi-Fi bulbs (such as KL125/KL110 in DTIM power-save mode), falling back to a
      * dual-packet UDP query if TCP fails.
      */
-    private fun sendCommand(host: String, port: Int, jsonCommand: String): String {
+    private fun sendCommand(
+        host: String,
+        port: Int,
+        jsonCommand: String,
+        onProgress: ((String) -> Unit)? = null
+    ): String {
         val encrypted = encryptPayload(jsonCommand)
         val firstTcpErr = try {
             return sendTcpCommand(host, port, encrypted, connectTimeoutMs = 1500, readTimeoutMs = 2000)
@@ -426,6 +504,7 @@ object KasaLanController {
         // Sleeping Kasa bulbs frequently drop the first TCP SYN while waking from Wi-Fi power-save.
         // Send a lightweight UDP wake-up nudge and retry TCP immediately before giving up on TCP.
         if (firstTcpErr is SocketTimeoutException) {
+            onProgress?.invoke("Waking Kasa bulb & retrying…")
             DebugLogStore.d(
                 LogCategory.EXECUTOR,
                 "Kasa TCP 9999 initial timeout for $host — waking bulb and retrying TCP",

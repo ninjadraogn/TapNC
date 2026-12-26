@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -64,6 +65,7 @@ import com.example.ui.components.ConsoleCard
 import com.example.ui.components.HelpInfoButton
 import com.example.ui.components.LockStateBadge
 import com.example.ui.components.NfcPulseRadar
+import com.example.ui.components.SegmentedPillRow
 import com.example.ui.components.tapFlowInputColors
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
@@ -73,6 +75,8 @@ fun InspectorScreen(
     tagsState: CloudListState<NfcTagDocument>,
     routines: List<RoutineDocument>,
     smartRules: Map<String, TagSmartRule>,
+    proToolsEnabled: Boolean = false,
+    onSetProToolsEnabled: (Boolean) -> Unit = {},
     onArmInspect: () -> Unit,
     onArmPermanentLock: (String) -> Unit,
     onArmPasswordConfig: (newPwd: String?, currentPwd: String) -> Unit,
@@ -177,6 +181,18 @@ fun InspectorScreen(
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // 0. Guided Simple vs Pro Tools Switcher (synced with Studio)
+        item {
+            SegmentedPillRow(
+                items = listOf(false, true),
+                selected = proToolsEnabled,
+                onSelect = onSetProToolsEnabled,
+                label = { isPro -> if (isPro) "Pro Tools" else "Simple Mode" },
+                icon = { isPro -> if (isPro) Icons.Rounded.Code else Icons.Rounded.AutoAwesome },
+                testTagPrefix = "lab_complexity"
+            )
+        }
+
         // 1. Tactile NFC Scanner Hero Card
         item {
             ConsoleCard(
@@ -230,65 +246,68 @@ fun InspectorScreen(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Scan & Inspect Tag", style = MaterialTheme.typography.titleSmall)
                 }
-                Spacer(modifier = Modifier.height(10.dp))
-                // Compact hardware utility pills
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilledTonalButton(
-                        onClick = { showPasswordDialog = true },
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = MaterialTheme.colorScheme.onSurface
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("inspector_password_button")
+                if (proToolsEnabled) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    // Compact hardware utility pills (Pro Tools)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Rounded.Password, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Password", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                    }
-                    FilledTonalButton(
-                        onClick = { showLockConfirmDialog = true },
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
-                            contentColor = MaterialTheme.colorScheme.error
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("inspector_lock_readonly_button")
-                    ) {
-                        Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Lock RO", style = MaterialTheme.typography.labelMedium, maxLines = 1)
-                    }
-                    FilledTonalButton(
-                        onClick = { onArmErase(unlockPwdForAction) },
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                        ),
-                        modifier = Modifier
-                            .weight(0.85f)
-                            .testTag("inspector_erase_button")
-                    ) {
-                        Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Erase", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        FilledTonalButton(
+                            onClick = { showPasswordDialog = true },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("inspector_password_button")
+                        ) {
+                            Icon(Icons.Rounded.Password, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Password", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = { showLockConfirmDialog = true },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("inspector_lock_readonly_button")
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Lock RO", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = { onArmErase(unlockPwdForAction) },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                            ),
+                            modifier = Modifier
+                                .weight(0.85f)
+                                .testTag("inspector_erase_button")
+                        ) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Erase", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                        }
                     }
                 }
             }
         }
 
-        // 1b. JSON Schema Validator Lab Card
+        // 1b. JSON Schema Validator Lab Card (Pro Tools)
+        if (proToolsEnabled) {
         item {
             ConsoleCard(
                 borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
@@ -349,6 +368,7 @@ fun InspectorScreen(
                 }
             }
         }
+        }
 
         // 2. Live Scanned Physical Tag Card
         if (latestInspection != null) {
@@ -356,6 +376,7 @@ fun InspectorScreen(
                 InspectionTelemetryCard(
                     inspection = latestInspection,
                     activeRule = smartRules[latestInspection.tagUid.uppercase()],
+                    proToolsEnabled = proToolsEnabled,
                     onOpenHexDump = { showHexDumpSheet = true },
                     onConfigureRule = {
                         ruleDialogTarget = latestInspection.tagUid to (latestInspection.parsedPayload?.routineName ?: latestInspection.chipType)
@@ -425,6 +446,7 @@ fun InspectorScreen(
                         CatalogTagCard(
                             tag = tag,
                             activeRule = smartRules[tag.tagUid.uppercase()],
+                            proToolsEnabled = proToolsEnabled,
                             onLoadToWriter = { onLoadJsonToWriter(tag.payloadJson, tag.label) },
                             onBatchClone = { onArmBatchClone(tag.payloadJson, tag.label) },
                             onConfigureRule = { ruleDialogTarget = tag.tagUid to tag.label },
@@ -443,6 +465,7 @@ fun InspectorScreen(
 private fun InspectionTelemetryCard(
     inspection: Ntag215Inspection,
     activeRule: TagSmartRule?,
+    proToolsEnabled: Boolean,
     onOpenHexDump: () -> Unit,
     onConfigureRule: () -> Unit,
     onBatchClone: (String) -> Unit,
@@ -587,7 +610,7 @@ private fun InspectionTelemetryCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (inspection.memoryPages.isNotEmpty()) {
+            if (proToolsEnabled && inspection.memoryPages.isNotEmpty()) {
                 FilledTonalButton(
                     onClick = onOpenHexDump,
                     shape = RoundedCornerShape(50),
@@ -622,19 +645,21 @@ private fun InspectionTelemetryCard(
         }
 
         if (!inspection.decodedJson.isNullOrBlank()) {
-            Spacer(modifier = Modifier.height(12.dp))
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.background.copy(alpha = 0.85f),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.07f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = inspection.decodedJson,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(12.dp)
-                )
+            if (proToolsEnabled) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.background.copy(alpha = 0.85f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.07f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = inspection.decodedJson,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(10.dp))
             Row(
@@ -652,35 +677,39 @@ private fun InspectionTelemetryCard(
                 ) {
                     Icon(Icons.Rounded.Code, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Edit JSON")
+                    Text(if (proToolsEnabled) "Edit JSON" else "Edit in Studio")
                 }
-                Button(
-                    onClick = { onBatchClone(inspection.decodedJson) },
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("batch_clone_inspected_tag_button")
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Batch Clone")
+                if (proToolsEnabled) {
+                    Button(
+                        onClick = { onBatchClone(inspection.decodedJson) },
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("batch_clone_inspected_tag_button")
+                    ) {
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Batch Clone")
+                    }
                 }
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            FilledTonalButton(
-                onClick = { onValidateSchema(inspection.decodedJson) },
-                shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                    contentColor = MaterialTheme.colorScheme.primary
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("validate_inspected_tag_schema_button")
-            ) {
-                Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Validate Tag JSON Schema")
+            if (proToolsEnabled) {
+                Spacer(modifier = Modifier.height(8.dp))
+                FilledTonalButton(
+                    onClick = { onValidateSchema(inspection.decodedJson) },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        contentColor = MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("validate_inspected_tag_schema_button")
+                ) {
+                    Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Validate Tag JSON Schema")
+                }
             }
         }
     }
@@ -690,6 +719,7 @@ private fun InspectionTelemetryCard(
 private fun CatalogTagCard(
     tag: NfcTagDocument,
     activeRule: TagSmartRule?,
+    proToolsEnabled: Boolean,
     onLoadToWriter: () -> Unit,
     onBatchClone: () -> Unit,
     onConfigureRule: () -> Unit,
@@ -788,16 +818,18 @@ private fun CatalogTagCard(
             ) {
                 Text("Rule")
             }
-            FilledTonalButton(
-                onClick = onBatchClone,
-                shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    contentColor = MaterialTheme.colorScheme.secondary
-                ),
-                modifier = Modifier.weight(1f)
-            ) {
-                Text("Clone")
+            if (proToolsEnabled) {
+                FilledTonalButton(
+                    onClick = onBatchClone,
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.secondary
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Clone")
+                }
             }
         }
     }

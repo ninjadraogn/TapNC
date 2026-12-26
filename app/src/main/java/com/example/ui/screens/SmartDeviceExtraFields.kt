@@ -35,6 +35,7 @@ import com.example.automation.PhoneUtilityPreset
 import com.example.automation.RokuActionPreset
 import com.example.automation.RokuDeviceItem
 import com.example.automation.SonosActionPreset
+import com.example.automation.SonosDeviceItem
 import com.example.automation.SwitchBotCommandPreset
 import com.example.automation.SwitchBotDeviceItem
 import com.example.automation.WakeOnLanController
@@ -132,9 +133,54 @@ internal fun SonosConfigSection(
     selectedPreset: SonosActionPreset,
     onPresetChange: (SonosActionPreset) -> Unit,
     volumePercent: Int,
-    onVolumeChange: (Int) -> Unit
+    onVolumeChange: (Int) -> Unit,
+    scanning: Boolean = false,
+    scanDone: Boolean = false,
+    discovered: List<SonosDeviceItem> = emptyList(),
+    onScanSonos: () -> Unit = {},
+    onSelectSonos: (SonosDeviceItem) -> Unit = {}
 ) {
     val inputColors = tapFlowInputColors()
+
+    FilledTonalButton(
+        onClick = onScanSonos,
+        enabled = !scanning,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("scan_sonos_button")
+    ) {
+        if (scanning) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Scanning Wi-Fi for Sonos…")
+        } else {
+            Icon(Icons.Rounded.WifiFind, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Scan Wi-Fi for Sonos Speakers")
+        }
+    }
+
+    if (discovered.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            discovered.forEach { dev ->
+                FilterChip(
+                    selected = sonosIp.trim() == dev.ip,
+                    onClick = { onSelectSonos(dev) },
+                    label = { Text("${dev.roomName} • ${dev.ip}", style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("sonos_device_${dev.ip}")
+                )
+            }
+        }
+    } else if (scanDone) {
+        Text(
+            text = "No Sonos speakers answered SSDP on this Wi-Fi. Enter your Sonos IP from the Sonos app (Settings → System → About My System).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.tertiary
+        )
+    }
 
     OutlinedTextField(
         value = sonosIp,

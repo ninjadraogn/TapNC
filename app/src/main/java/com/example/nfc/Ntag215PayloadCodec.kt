@@ -65,7 +65,9 @@ object Ntag215PayloadCodec {
                 if (action.payload.isNotBlank()) obj.put("b", action.payload.trim())
                 if (action.authHeader.isNotBlank()) obj.put("h", action.authHeader.trim())
             }
-            if (type == ActionType.DEVICE_VOLUME || type == ActionType.DEVICE_TIMER || type == ActionType.DEVICE_DND) {
+            if (type == ActionType.DEVICE_VOLUME || type == ActionType.DEVICE_TIMER ||
+                type == ActionType.DEVICE_DND || type == ActionType.WAIT_DELAY
+            ) {
                 obj.put("val", action.valueInt)
             }
             arr.put(obj)

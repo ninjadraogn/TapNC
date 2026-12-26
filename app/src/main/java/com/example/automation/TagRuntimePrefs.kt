@@ -1,6 +1,7 @@
 package com.example.automation
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -67,6 +68,99 @@ class TagRuntimePrefs(context: Context) {
 
     fun setLocalOfflineMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_LOCAL_OFFLINE_MODE, enabled).apply()
+    }
+
+    /**
+     * Guided Simple Mode is the default (false). When true, Studio & Lab reveal power-user Pro Tools
+     * (raw JSON, Schema Validator, chip selector, hex dumps, hardware locks, batch clone).
+     */
+    fun isProToolsEnabled(): Boolean = prefs.getBoolean(KEY_PRO_TOOLS_ENABLED, false)
+
+    fun setProToolsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PRO_TOOLS_ENABLED, enabled).apply()
+    }
+
+    fun getQuickTileRoutineId(): String? =
+        prefs.getString(KEY_QUICK_TILE_ROUTINE_ID, null)?.trim()?.ifBlank { null }
+
+    fun getQuickTileRoutineName(): String? =
+        prefs.getString(KEY_QUICK_TILE_ROUTINE_NAME, null)?.trim()?.ifBlank { null }
+
+    fun setQuickTileRoutine(routineId: String, routineName: String) {
+        prefs.edit()
+            .putString(KEY_QUICK_TILE_ROUTINE_ID, routineId.trim())
+            .putString(KEY_QUICK_TILE_ROUTINE_NAME, routineName.trim().take(48))
+            .apply()
+    }
+
+    fun clearQuickTileRoutine() {
+        prefs.edit()
+            .remove(KEY_QUICK_TILE_ROUTINE_ID)
+            .remove(KEY_QUICK_TILE_ROUTINE_NAME)
+            .apply()
+    }
+
+    fun getFavoriteRoutineIds(): Set<String> {
+        return prefs.getStringSet(KEY_FAVORITE_ROUTINE_IDS, emptySet())
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            ?: emptySet()
+    }
+
+    fun toggleFavoriteRoutineId(routineId: String): Set<String> {
+        val clean = routineId.trim()
+        if (clean.isEmpty()) return getFavoriteRoutineIds()
+        val updated = getFavoriteRoutineIds().toMutableSet()
+        if (!updated.add(clean)) {
+            updated.remove(clean)
+        }
+        prefs.edit().putStringSet(KEY_FAVORITE_ROUTINE_IDS, updated).apply()
+        return updated
+    }
+
+    data class WidgetRoutineEntry(
+        val id: String,
+        val name: String,
+        val room: String,
+        val isFavorite: Boolean
+    )
+
+    fun saveWidgetRoutinesSnapshot(entries: List<WidgetRoutineEntry>) {
+        val arr = JSONArray()
+        entries.take(4).forEach { item ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id.trim().take(128))
+                    put("name", item.name.trim().take(48))
+                    put("room", item.room.trim().take(28))
+                    put("fav", item.isFavorite)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_WIDGET_ROUTINES_SNAPSHOT, arr.toString()).apply()
+    }
+
+    fun loadWidgetRoutinesSnapshot(): List<WidgetRoutineEntry> {
+        val raw = prefs.getString(KEY_WIDGET_ROUTINES_SNAPSHOT, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = mutableListOf<WidgetRoutineEntry>()
+            for (i in 0 until minOf(arr.length(), 4)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                val name = obj.optString("name").trim()
+                if (id.isNotEmpty() && name.isNotEmpty()) {
+                    out += WidgetRoutineEntry(
+                        id = id,
+                        name = name,
+                        room = obj.optString("room").trim(),
+                        isFavorite = obj.optBoolean("fav", false)
+                    )
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
     }
 
     /**
@@ -163,6 +257,11 @@ class TagRuntimePrefs(context: Context) {
         private const val KEY_SILENT_TAP_MODE = "silent_tap_mode"
         private const val KEY_MUTE_TAP_FEEDBACK = "mute_tap_feedback"
         private const val KEY_LOCAL_OFFLINE_MODE = "local_offline_mode"
+        private const val KEY_PRO_TOOLS_ENABLED = "pro_tools_enabled"
+        private const val KEY_QUICK_TILE_ROUTINE_ID = "quick_tile_routine_id"
+        private const val KEY_QUICK_TILE_ROUTINE_NAME = "quick_tile_routine_name"
+        private const val KEY_FAVORITE_ROUTINE_IDS = "favorite_routine_ids"
+        private const val KEY_WIDGET_ROUTINES_SNAPSHOT = "widget_routines_snapshot"
         private const val TOGGLE_PREFIX = "toggle_state_"
         private const val RULE_PREFIX = "smart_rule_"
         private const val TRUSTED_GUEST_PREFIX = "trusted_guest_sha256_"

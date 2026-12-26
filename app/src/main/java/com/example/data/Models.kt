@@ -13,7 +13,8 @@ enum class ActionType(val shortCode: String, val displayLabel: String) {
     DEVICE_DND("dnd", "Do Not Disturb"),
     DEVICE_SETTINGS("set", "Connectivity Settings"),
     DEVICE_APP("app", "Launch App"),
-    DEVICE_TIMER("tmr", "Quick Timer");
+    DEVICE_TIMER("tmr", "Quick Timer"),
+    WAIT_DELAY("dly", "Wait Delay");
 
     companion object {
         fun fromNameSafe(raw: String?): ActionType =
@@ -36,7 +37,9 @@ enum class TagLockState(val displayLabel: String) {
 enum class TriggerSource(val displayLabel: String) {
     NFC_TAP("NFC Tap"),
     MANUAL_RUN("Manual Run"),
-    WRITE_VERIFY("Write Verified");
+    WRITE_VERIFY("Write Verified"),
+    HOME_SHORTCUT("Home Shortcut"),
+    QUICK_TILE("Quick Settings Tile");
 
     companion object {
         fun fromNameSafe(raw: String?): TriggerSource =

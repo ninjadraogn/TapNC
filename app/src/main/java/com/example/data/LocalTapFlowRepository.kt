@@ -33,6 +33,8 @@ class LocalTapFlowRepository private constructor(context: Context) : TapFlowData
 
     override fun observeRoutines(): Flow<List<RoutineDocument>> = _routines.asStateFlow()
 
+    fun loadRoutinesSnapshotSync(): List<RoutineDocument> = synchronized(lock) { _routines.value }
+
     override fun observeTags(): Flow<List<NfcTagDocument>> = _tags.asStateFlow()
 
     override fun observeExecutionLogs(): Flow<List<ExecutionLogDocument>> = _logs.asStateFlow()

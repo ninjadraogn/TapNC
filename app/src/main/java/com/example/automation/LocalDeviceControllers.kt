@@ -1,5 +1,6 @@
 package com.example.automation
 
+import android.content.Context
 import android.net.Uri
 import com.example.diagnostics.DebugLogStore
 import com.example.diagnostics.LogCategory
@@ -122,43 +123,97 @@ object RokuEcpController {
         return xml.substring(start + open.length, end).takeIf { it.isNotBlank() }
     }
 
-    suspend fun executeRokuUri(rawUri: String): PlatformCommandResult = withContext(Dispatchers.IO) {
+    suspend fun executeRokuUri(
+        rawUri: String,
+        expectedNameHint: String? = null,
+        context: Context? = null,
+        onProgress: ((String) -> Unit)? = null
+    ): PlatformCommandResult = withContext(Dispatchers.IO) {
         val parsed = runCatching { Uri.parse(rawUri.trim()) }.getOrNull()
             ?: return@withContext PlatformCommandResult(false, "Invalid Roku URI.")
         if (!parsed.userInfo.isNullOrEmpty()) {
             DebugLogStore.security("Blocked Roku URI containing embedded credentials")
             return@withContext PlatformCommandResult(false, "Embedded credentials in Roku URI are not allowed.")
         }
-        val ip = parsed.host?.trim().orEmpty()
-        if (!TapoLanController.isPrivateIpv4(ip)) {
-            DebugLogStore.security("Blocked Roku command to non-private host", "host=$ip")
-            return@withContext PlatformCommandResult(false, "Roku IP '$ip' must be a private local Wi-Fi IPv4 address.")
+        val originalIp = parsed.host?.trim().orEmpty()
+        if (!TapoLanController.isPrivateIpv4(originalIp)) {
+            DebugLogStore.security("Blocked Roku command to non-private host", "host=$originalIp")
+            return@withContext PlatformCommandResult(false, "Roku IP '$originalIp' must be a private local Wi-Fi IPv4 address.")
         }
         val segments = parsed.pathSegments.orEmpty()
         val mode = segments.getOrNull(0)?.lowercase().orEmpty()
         val value = segments.getOrNull(1)?.trim().orEmpty()
 
-        val targetUrl = when (mode) {
+        val ecpPath = when (mode) {
             "keypress" -> {
                 if (!SAFE_KEY_REGEX.matches(value)) {
                     DebugLogStore.security("Blocked invalid Roku keypress value", "value=$value")
                     return@withContext PlatformCommandResult(false, "Invalid Roku keypress '$value'")
                 }
-                "http://$ip:8060/keypress/$value"
+                "/keypress/$value"
             }
             "launch" -> {
                 if (!SAFE_APP_ID_REGEX.matches(value)) {
                     DebugLogStore.security("Blocked invalid Roku app ID", "value=$value")
                     return@withContext PlatformCommandResult(false, "Invalid Roku app ID '$value'")
                 }
-                "http://$ip:8060/launch/$value"
+                "/launch/$value"
             }
             else -> return@withContext PlatformCommandResult(false, "Expected roku://<ip>/keypress/<Key> or roku://<ip>/launch/<AppId>")
         }
 
-        try {
+        val cached = LanDeviceIpCache.load(context, "roku", originalIp)
+        val cachedRemapIp = cached?.remappedIp?.takeIf { it != originalIp && TapoLanController.isPrivateIpv4(it) }
+        if (cachedRemapIp != null) {
+            val cachedRes = runRokuPost(cachedRemapIp, ecpPath, mode, value)
+            if (cachedRes != null && cachedRes.succeeded) {
+                LanDeviceIpCache.save(context, "roku", originalIp, cachedRemapIp, cached.label, cached.model)
+                return@withContext cachedRes
+            }
+        }
+
+        val primaryRes = runRokuPost(originalIp, ecpPath, mode, value)
+        if (primaryRes != null && primaryRes.succeeded) {
+            LanDeviceIpCache.save(context, "roku", originalIp, originalIp, expectedNameHint ?: cached?.label, cached?.model)
+            return@withContext primaryRes
+        }
+
+        // Retry once on timeout (waking sleeping Roku TV) before scanning SSDP for DHCP IP change
+        if (primaryRes == null) {
+            onProgress?.invoke("Waking Roku TV & retrying…")
+            val retryRes = runRokuPost(originalIp, ecpPath, mode, value)
+            if (retryRes != null && retryRes.succeeded) {
+                LanDeviceIpCache.save(context, "roku", originalIp, originalIp, expectedNameHint ?: cached?.label, cached?.model)
+                return@withContext retryRes
+            }
+            onProgress?.invoke("Roku IP changed — scanning Wi-Fi…")
+            val discovered = runCatching { discoverRokuDevices(timeoutMs = 1300) }.getOrDefault(emptyList())
+            val matched = findBestMatchingRokuDevice(
+                discovered = discovered,
+                expectedNameHint = expectedNameHint,
+                knownName = cached?.label,
+                excludeIp = originalIp
+            )
+            if (matched != null && TapoLanController.isPrivateIpv4(matched.ip)) {
+                DebugLogStore.i(LogCategory.EXECUTOR, "Auto-recovered Roku DHCP IP for '${matched.name}' -> ${matched.ip}")
+                val recovered = runRokuPost(matched.ip, ecpPath, mode, value)
+                if (recovered != null && recovered.succeeded) {
+                    LanDeviceIpCache.save(context, "roku", originalIp, matched.ip, matched.name, matched.model)
+                    return@withContext PlatformCommandResult(true, "${recovered.message} (auto-updated IP)")
+                }
+            }
+            return@withContext PlatformCommandResult(
+                false,
+                "Roku LAN error ($originalIp): couldn't reach Roku on Wi-Fi — verify phone & TV share Wi-Fi."
+            )
+        }
+        primaryRes
+    }
+
+    private fun runRokuPost(ip: String, ecpPath: String, mode: String, value: String): PlatformCommandResult? {
+        return try {
             val req = Request.Builder()
-                .url(targetUrl)
+                .url("http://$ip:8060$ecpPath")
                 .post(EMPTY_BODY)
                 .build()
             httpClient.newCall(req).execute().use { resp ->
@@ -169,11 +224,44 @@ object RokuEcpController {
                     PlatformCommandResult(false, "Roku HTTP ${resp.code} ${resp.message} (check Settings → System → Advanced → Control by mobile apps)".trim())
                 }
             }
-        } catch (e: Exception) {
-            PlatformCommandResult(false, "Roku LAN error ($ip): ${e.localizedMessage ?: e::class.java.simpleName}")
+        } catch (_: Exception) {
+            null
         }
     }
+
+    internal fun findBestMatchingRokuDevice(
+        discovered: List<RokuDeviceItem>,
+        expectedNameHint: String?,
+        knownName: String? = null,
+        excludeIp: String? = null
+    ): RokuDeviceItem? {
+        val validPrivate = discovered.filter {
+            TapoLanController.isPrivateIpv4(it.ip) && (excludeIp == null || it.ip != excludeIp)
+        }
+        if (validPrivate.isEmpty()) return null
+        val candidates = listOfNotNull(knownName, expectedNameHint)
+            .map { LanDeviceIpCache.normalizeDeviceLabel(it) }
+            .filter { it.isNotBlank() }
+        for (target in candidates) {
+            validPrivate.firstOrNull { LanDeviceIpCache.normalizeDeviceLabel(it.name) == target }?.let { return it }
+        }
+        for (target in candidates) {
+            val partial = validPrivate.filter { dev ->
+                val norm = LanDeviceIpCache.normalizeDeviceLabel(dev.name)
+                norm.isNotBlank() && (norm.contains(target) || target.contains(norm))
+            }
+            if (partial.size == 1) return partial.first()
+        }
+        if (validPrivate.size == 1) return validPrivate.first()
+        return null
+    }
 }
+
+data class SonosDeviceItem(
+    val ip: String,
+    val roomName: String,
+    val model: String
+)
 
 /**
  * Direct local-LAN controller for Sonos speakers via UPnP SOAP on TCP port 1400 — zero cloud, zero API key.
@@ -195,22 +283,100 @@ object SonosLanController {
             .build()
     }
 
-    suspend fun executeSonosUri(rawUri: String): PlatformCommandResult = withContext(Dispatchers.IO) {
+    suspend fun discoverSonosDevices(timeoutMs: Int = 1400): List<SonosDeviceItem> = withContext(Dispatchers.IO) {
+        val foundIps = linkedSetOf<String>()
+        val searchPayload = (
+            "M-SEARCH * HTTP/1.1\r\n" +
+                "Host: 239.255.255.250:1900\r\n" +
+                "Man: \"ssdp:discover\"\r\n" +
+                "ST: urn:schemas-upnp-org:device:ZonePlayer:1\r\n" +
+                "MX: 1\r\n\r\n"
+            ).toByteArray(Charsets.UTF_8)
+
+        runCatching {
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 350
+                val group = InetAddress.getByName("239.255.255.250")
+                socket.send(DatagramPacket(searchPayload, searchPayload.size, group, 1900))
+                val deadline = System.currentTimeMillis() + timeoutMs
+                val buf = ByteArray(2048)
+                while (System.currentTimeMillis() < deadline) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    try {
+                        socket.receive(pkt)
+                        val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                        val locLine = text.lineSequence().firstOrNull {
+                            it.startsWith("LOCATION:", ignoreCase = true)
+                        }
+                        val host = locLine?.substringAfter(":")?.trim()?.let { rawLoc ->
+                            runCatching { java.net.URI(rawLoc).host }.getOrNull()
+                        } ?: pkt.address?.hostAddress
+                        if (!host.isNullOrBlank() && TapoLanController.isPrivateIpv4(host)) {
+                            foundIps.add(host)
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    }
+                }
+            }
+        }
+
+        val devices = foundIps.map { ip ->
+            fetchSonosDeviceInfo(ip) ?: SonosDeviceItem(ip = ip, roomName = "Sonos ($ip)", model = "Sonos Speaker")
+        }.sortedBy { it.roomName.lowercase() }
+        DebugLogStore.i(LogCategory.EXECUTOR, "Sonos SSDP scan found ${devices.size} speaker(s)")
+        devices
+    }
+
+    private fun fetchSonosDeviceInfo(ip: String): SonosDeviceItem? {
+        if (!TapoLanController.isPrivateIpv4(ip)) return null
+        return runCatching {
+            val req = Request.Builder()
+                .url("http://$ip:1400/xml/device_description.xml")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val xml = resp.body?.string().orEmpty()
+                val room = extractXmlTag(xml, "roomName")
+                    ?: extractXmlTag(xml, "friendlyName")
+                    ?: "Sonos ($ip)"
+                val model = extractXmlTag(xml, "modelName") ?: "Sonos Speaker"
+                SonosDeviceItem(ip = ip, roomName = room.trim(), model = model.trim())
+            }
+        }.getOrNull()
+    }
+
+    private fun extractXmlTag(xml: String, tag: String): String? {
+        val open = "<$tag>"
+        val close = "</$tag>"
+        val start = xml.indexOf(open)
+        if (start < 0) return null
+        val end = xml.indexOf(close, start + open.length)
+        if (end < 0) return null
+        return xml.substring(start + open.length, end).takeIf { it.isNotBlank() }
+    }
+
+    suspend fun executeSonosUri(
+        rawUri: String,
+        expectedRoomHint: String? = null,
+        context: Context? = null,
+        onProgress: ((String) -> Unit)? = null
+    ): PlatformCommandResult = withContext(Dispatchers.IO) {
         val parsed = runCatching { Uri.parse(rawUri.trim()) }.getOrNull()
             ?: return@withContext PlatformCommandResult(false, "Invalid Sonos URI.")
         if (!parsed.userInfo.isNullOrEmpty()) {
             DebugLogStore.security("Blocked Sonos URI containing embedded credentials")
             return@withContext PlatformCommandResult(false, "Embedded credentials in Sonos URI are not allowed.")
         }
-        val ip = parsed.host?.trim().orEmpty()
-        if (!TapoLanController.isPrivateIpv4(ip)) {
-            DebugLogStore.security("Blocked Sonos command to non-private host", "host=$ip")
-            return@withContext PlatformCommandResult(false, "Sonos speaker IP '$ip' must be a private local Wi-Fi IPv4 address.")
+        val originalIp = parsed.host?.trim().orEmpty()
+        if (!TapoLanController.isPrivateIpv4(originalIp)) {
+            DebugLogStore.security("Blocked Sonos command to non-private host", "host=$originalIp")
+            return@withContext PlatformCommandResult(false, "Sonos speaker IP '$originalIp' must be a private local Wi-Fi IPv4 address.")
         }
         val segments = parsed.pathSegments.orEmpty()
         val cmd = segments.getOrNull(0)?.lowercase().orEmpty()
 
-        val (path, service, actionName, innerBody, friendlyDesc) = when (cmd) {
+        val soap = when (cmd) {
             "play" -> SoapCall(
                 path = "/MediaRenderer/AVTransport/Control",
                 service = "urn:schemas-upnp-org:service:AVTransport:1",
@@ -273,26 +439,101 @@ object SonosLanController {
         val envelope = """<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
   <s:Body>
-    <u:$actionName xmlns:u="$service">$innerBody</u:$actionName>
+    <u:${soap.action} xmlns:u="${soap.service}">${soap.innerXml}</u:${soap.action}>
   </s:Body>
 </s:Envelope>"""
 
-        try {
+        val cached = LanDeviceIpCache.load(context, "sonos", originalIp)
+        val cachedRemapIp = cached?.remappedIp?.takeIf { it != originalIp && TapoLanController.isPrivateIpv4(it) }
+        if (cachedRemapIp != null) {
+            val cachedRes = runSonosSoap(cachedRemapIp, soap, envelope)
+            if (cachedRes != null && cachedRes.succeeded) {
+                LanDeviceIpCache.save(context, "sonos", originalIp, cachedRemapIp, cached.label, cached.model)
+                return@withContext cachedRes
+            }
+        }
+
+        val primaryRes = runSonosSoap(originalIp, soap, envelope)
+        if (primaryRes != null && primaryRes.succeeded) {
+            LanDeviceIpCache.save(context, "sonos", originalIp, originalIp, expectedRoomHint ?: cached?.label, cached?.model)
+            return@withContext primaryRes
+        }
+
+        if (primaryRes == null) {
+            onProgress?.invoke("Waking Sonos speaker & retrying…")
+            val retryRes = runSonosSoap(originalIp, soap, envelope)
+            if (retryRes != null && retryRes.succeeded) {
+                LanDeviceIpCache.save(context, "sonos", originalIp, originalIp, expectedRoomHint ?: cached?.label, cached?.model)
+                return@withContext retryRes
+            }
+            onProgress?.invoke("Sonos IP changed — scanning Wi-Fi…")
+            val discovered = runCatching { discoverSonosDevices(timeoutMs = 1300) }.getOrDefault(emptyList())
+            val matched = findBestMatchingSonosDevice(
+                discovered = discovered,
+                expectedRoomHint = expectedRoomHint,
+                knownRoom = cached?.label,
+                excludeIp = originalIp
+            )
+            if (matched != null && TapoLanController.isPrivateIpv4(matched.ip)) {
+                DebugLogStore.i(LogCategory.EXECUTOR, "Auto-recovered Sonos DHCP IP for '${matched.roomName}' -> ${matched.ip}")
+                val recovered = runSonosSoap(matched.ip, soap, envelope)
+                if (recovered != null && recovered.succeeded) {
+                    LanDeviceIpCache.save(context, "sonos", originalIp, matched.ip, matched.roomName, matched.model)
+                    return@withContext PlatformCommandResult(true, "${recovered.message} (auto-updated IP)")
+                }
+            }
+            return@withContext PlatformCommandResult(
+                false,
+                "Sonos LAN error ($originalIp): couldn't reach Sonos speaker on Wi-Fi."
+            )
+        }
+        primaryRes
+    }
+
+    private fun runSonosSoap(ip: String, soap: SoapCall, envelope: String): PlatformCommandResult? {
+        return try {
             val req = Request.Builder()
-                .url("http://$ip:1400$path")
-                .header("SOAPACTION", "\"$service#$actionName\"")
+                .url("http://$ip:1400${soap.path}")
+                .header("SOAPACTION", "\"${soap.service}#${soap.action}\"")
                 .post(envelope.toRequestBody(XML_MEDIA_TYPE))
                 .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    PlatformCommandResult(true, "$friendlyDesc on Sonos ($ip)")
+                    PlatformCommandResult(true, "${soap.desc} on Sonos ($ip)")
                 } else {
                     PlatformCommandResult(false, "Sonos HTTP ${resp.code} ${resp.message}".trim())
                 }
             }
-        } catch (e: Exception) {
-            PlatformCommandResult(false, "Sonos LAN error ($ip): ${e.localizedMessage ?: e::class.java.simpleName}")
+        } catch (_: Exception) {
+            null
         }
+    }
+
+    internal fun findBestMatchingSonosDevice(
+        discovered: List<SonosDeviceItem>,
+        expectedRoomHint: String?,
+        knownRoom: String? = null,
+        excludeIp: String? = null
+    ): SonosDeviceItem? {
+        val validPrivate = discovered.filter {
+            TapoLanController.isPrivateIpv4(it.ip) && (excludeIp == null || it.ip != excludeIp)
+        }
+        if (validPrivate.isEmpty()) return null
+        val candidates = listOfNotNull(knownRoom, expectedRoomHint)
+            .map { LanDeviceIpCache.normalizeDeviceLabel(it) }
+            .filter { it.isNotBlank() }
+        for (target in candidates) {
+            validPrivate.firstOrNull { LanDeviceIpCache.normalizeDeviceLabel(it.roomName) == target }?.let { return it }
+        }
+        for (target in candidates) {
+            val partial = validPrivate.filter { dev ->
+                val norm = LanDeviceIpCache.normalizeDeviceLabel(dev.roomName)
+                norm.isNotBlank() && (norm.contains(target) || target.contains(norm))
+            }
+            if (partial.size == 1) return partial.first()
+        }
+        if (validPrivate.size == 1) return validPrivate.first()
+        return null
     }
 
     private data class SoapCall(
