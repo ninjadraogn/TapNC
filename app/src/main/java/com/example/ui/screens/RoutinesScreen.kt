@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -55,6 +60,8 @@ import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Weekend
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,9 +69,11 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -79,11 +88,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.ExecutionLogDocument
 import com.example.data.ExecutionStatus
@@ -538,6 +549,23 @@ private fun SmartHomeHeroCard(
         label = "dotAlpha"
     )
 
+    val context = LocalContext.current
+    var showBackgroundInfoDialog by remember { mutableStateOf(false) }
+    var hasNotifPermission by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotifPermission = granted
+    }
+
     val (statusAccent, statusLabel) = when (nfcStatus) {
         NfcHardwareStatus.READY -> MaterialTheme.colorScheme.secondary to "NFC Ready"
         NfcHardwareStatus.DISABLED -> MaterialTheme.colorScheme.tertiary to "NFC Off"
@@ -655,7 +683,13 @@ private fun SmartHomeHeroCard(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(50))
-                            .clickable { onToggleSilentTapMode(!silentTapMode) }
+                            .clickable {
+                                val nextEnabled = !silentTapMode
+                                onToggleSilentTapMode(nextEnabled)
+                                if (nextEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission) {
+                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }
                             .testTag("silent_tap_mode_switch")
                     ) {
                         Row(
@@ -670,19 +704,74 @@ private fun SmartHomeHeroCard(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (silentTapMode) "No-App Tap ON" else "No-App Tap",
+                                text = if (silentTapMode) "Background ON" else "Background OFF",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = if (silentTapMode) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
                             )
                         }
                     }
-                    HelpInfoButton(
-                        title = "No-App Background Tap Mode",
-                        body = "When ON, tapping a trusted NFC sticker runs your lights invisibly in the background WITHOUT opening TapNC — just unlock your phone and tap from your Home screen or any app.\n\nWhen OFF, tapping a sticker opens TapNC to show the full step-by-step report.",
-                        testTag = "help_silent_tap_mode",
-                        tint = Color.White.copy(alpha = 0.85f)
-                    )
+                    IconButton(
+                        onClick = { showBackgroundInfoDialog = true },
+                        modifier = Modifier.testTag("help_silent_tap_mode")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                            contentDescription = "Background Service & Lock-Screen Setup",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
+            }
+
+            if (showBackgroundInfoDialog) {
+                AlertDialog(
+                    onDismissRequest = { showBackgroundInfoDialog = false },
+                    title = { Text("Background Foreground Service") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "When ON, TapNC dispatches trusted NFC stickers, Home shortcuts, Widget buttons, and Quick Settings tiles directly into a silent Android Foreground Service — running routines immediately even when TapNC is minimized or closed.",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = "Lock-screen NFC tip: TapNC is enabled to receive NFC intents over the lock screen. If your phone still asks to unlock before scanning, open Phone NFC Settings below and turn OFF \"Require device unlock for NFC\".",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("grant_fgs_notifications_button")
+                                ) {
+                                    Text("Allow Live Background Status Notification")
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    showBackgroundInfoDialog = false
+                                    onOpenNfcSettings()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("open_lockscreen_nfc_settings_button")
+                            ) {
+                                Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Open Phone NFC Settings")
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showBackgroundInfoDialog = false }) {
+                            Text("Done")
+                        }
+                    }
+                )
             }
 
             // Middle Quiet Tap (No Sound / No Buzz) Pill

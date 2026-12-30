@@ -657,5 +657,134 @@ class SmartHomeAndSecurityUnitTest {
         assertTrue(entries[1].isFavorite)
         assertTrue(entries.none { it.id == "../bad/id" })
     }
+
+    @Test
+    fun kasaKlapFallbackSelectsPrivateTargetSafelyAndHandlesRefusedCachedIp() {
+        val klapBedroom = TapoDiscoveredDevice("192.168.1.77", "KL125", "SMART.KASABULB", "KLAP", 2)
+        val klapLiving = TapoDiscoveredDevice("192.168.1.78", "L535", "SMART.TAPOBULB", "KLAP", 2)
+        val klapPublic = TapoDiscoveredDevice("8.8.8.8", "KL125", "SMART.KASABULB", "KLAP", 2)
+
+        // 1. Matches cachedRemapIp when originalHost went EHOSTUNREACH and cachedRemapIp refused 9999
+        assertEquals(
+            "192.168.1.77",
+            KasaLanController.selectKlapFallbackIp(
+                originalHost = "192.168.1.40",
+                cachedRemapIp = "192.168.1.77",
+                expectedAliasHint = "bedroom light",
+                knownModel = null,
+                klapDevices = listOf(klapBedroom, klapLiving),
+                sawConnRefusedOnOriginal = false,
+                sawConnRefusedOnCached = true
+            )
+        )
+
+        // 2. Matches sole KLAP device even when neither original nor cached IP matched
+        assertEquals(
+            "192.168.1.77",
+            KasaLanController.selectKlapFallbackIp(
+                originalHost = "192.168.1.40",
+                cachedRemapIp = "192.168.1.41",
+                expectedAliasHint = "bedroom light",
+                knownModel = null,
+                klapDevices = listOf(klapBedroom)
+            )
+        )
+
+        // 3. Rejects non-private/public IPs completely
+        assertNull(
+            KasaLanController.selectKlapFallbackIp(
+                originalHost = "8.8.8.8",
+                cachedRemapIp = "8.8.4.4",
+                expectedAliasHint = "bedroom light",
+                knownModel = "KL125",
+                klapDevices = listOf(klapPublic),
+                sawConnRefusedOnOriginal = true,
+                sawConnRefusedOnCached = true
+            )
+        )
+
+        // 4. Falls back to refused private cachedRemapIp when UDP 20002 broadcast returned empty
+        assertEquals(
+            "192.168.1.55",
+            KasaLanController.selectKlapFallbackIp(
+                originalHost = "192.168.1.40",
+                cachedRemapIp = "192.168.1.55",
+                expectedAliasHint = "bedroom light",
+                knownModel = null,
+                klapDevices = emptyList(),
+                sawConnRefusedOnOriginal = false,
+                sawConnRefusedOnCached = true
+            )
+        )
+    }
+
+    @Test
+    fun backgroundRoutineRunnerDeduplicatesOverlapsAndCooldowns() {
+        val active = setOf("nfc:04AABBCC")
+        val lastDone = mapOf("nfc:04DDEEFF" to 10_000L, "routine:r1" to 10_000L)
+
+        // Active run is skipped
+        assertTrue(
+            com.example.automation.BackgroundRoutineRunner.shouldSkipDuplicate(
+                key = "nfc:04AABBCC",
+                nowMs = 15_000L,
+                cooldownMs = 900L,
+                activeKeys = active,
+                lastFinishedMap = lastDone
+            )
+        )
+        // Within cooldown window is skipped
+        assertTrue(
+            com.example.automation.BackgroundRoutineRunner.shouldSkipDuplicate(
+                key = "nfc:04DDEEFF",
+                nowMs = 10_500L,
+                cooldownMs = 900L,
+                activeKeys = active,
+                lastFinishedMap = lastDone
+            )
+        )
+        // After cooldown window is allowed
+        assertFalse(
+            com.example.automation.BackgroundRoutineRunner.shouldSkipDuplicate(
+                key = "nfc:04DDEEFF",
+                nowMs = 11_000L,
+                cooldownMs = 900L,
+                activeKeys = active,
+                lastFinishedMap = lastDone
+            )
+        )
+        // Unseen key is allowed
+        assertFalse(
+            com.example.automation.BackgroundRoutineRunner.shouldSkipDuplicate(
+                key = "routine:r2",
+                nowMs = 10_100L,
+                cooldownMs = 800L,
+                activeKeys = active,
+                lastFinishedMap = lastDone
+            )
+        )
+    }
+
+    @Test
+    fun foregroundServiceJobTokenAndNfcDispatcherActionValidationEnforceAllowlists() {
+        assertTrue(
+            com.example.automation.BackgroundRoutineRunner.isValidJobToken(
+                "550e8400-e29b-41d4-a716-446655440000"
+            )
+        )
+        assertFalse(com.example.automation.BackgroundRoutineRunner.isValidJobToken(null))
+        assertFalse(com.example.automation.BackgroundRoutineRunner.isValidJobToken(""))
+        assertFalse(com.example.automation.BackgroundRoutineRunner.isValidJobToken("https://evil.example/run"))
+        assertFalse(com.example.automation.BackgroundRoutineRunner.isValidJobToken("../550e8400-e29b-41d4-a716-446655440000"))
+
+        assertTrue(
+            com.example.nfc.NfcBackgroundDispatcher.isSupportedBackgroundNfcAction(
+                "android.nfc.action.NDEF_DISCOVERED"
+            )
+        )
+        assertFalse(com.example.nfc.NfcBackgroundDispatcher.isSupportedBackgroundNfcAction("android.intent.action.VIEW"))
+        assertFalse(com.example.nfc.NfcBackgroundDispatcher.isSupportedBackgroundNfcAction(null))
+    }
 }
+
 

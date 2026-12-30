@@ -176,6 +176,7 @@ class MainActivity : ComponentActivity() {
         configureAppCheck(this, intent)
 
         enableEdgeToEdge()
+        com.example.automation.TapNcExecutionService.ensureNotificationChannel(this)
 
         nfcAdapter = try {
             NfcAdapter.getDefaultAdapter(this)

@@ -79,7 +79,7 @@ object KasaLanController {
      * Broadcasts a Kasa get_sysinfo discovery packet on UDP port 9999 across all local IPv4 subnets
      * and collects every responding TP-Link Kasa bulb/plug on the user's Wi-Fi.
      */
-    suspend fun discoverDevices(timeoutMs: Long = 2200L): List<KasaDiscoveredDevice> =
+    suspend fun discoverDevices(timeoutMs: Long = 2600L): List<KasaDiscoveredDevice> =
         withContext(Dispatchers.IO) {
             val found = linkedMapOf<String, KasaDiscoveredDevice>()
             val queryBytes = encryptPayload(CMD_GET_SYSINFO)
@@ -95,10 +95,13 @@ object KasaLanController {
             try {
                 socket = DatagramSocket().apply {
                     broadcast = true
-                    soTimeout = 450
+                    soTimeout = 300
                 }
-                // Send twice (200ms apart) so Wi-Fi bulbs sleeping on DTIM beacons wake up reliably
-                repeat(2) { pass ->
+                // Send 3 staggered passes across the full timeout window so sleeping Wi-Fi bulbs
+                // on DTIM power-save beacons wake up and reply reliably.
+                val passes = 3
+                val passWindowMs = (timeoutMs / passes).coerceAtLeast(400L)
+                repeat(passes) {
                     broadcastTargets.forEach { targetAddr ->
                         try {
                             val pkt = DatagramPacket(queryBytes, queryBytes.size, targetAddr, KASA_PORT)
@@ -106,7 +109,7 @@ object KasaLanController {
                         } catch (_: Exception) {
                         }
                     }
-                    val deadline = System.currentTimeMillis() + (if (pass == 0) timeoutMs / 2 else timeoutMs / 2)
+                    val deadline = System.currentTimeMillis() + passWindowMs
                     val recvBuf = ByteArray(4096)
                     while (System.currentTimeMillis() < deadline) {
                         val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
@@ -118,7 +121,7 @@ object KasaLanController {
                                 found[ip] = dev
                             }
                         } catch (_: SocketTimeoutException) {
-                            break
+                            // Keep waiting until the pass deadline so slower DTIM bulbs aren't missed.
                         } catch (_: Exception) {
                         }
                     }
@@ -144,8 +147,8 @@ object KasaLanController {
     /**
      * Executes a `kasa://<ip>/<off|on|toggle>[?bri=1..100&ct=2500..6500]` command directly against a
      * local TP-Link Kasa device. Automatically recovers when the router reassigns the bulb's DHCP IP
-     * (via local UDP discovery + on-device IP remap cache) or when newer Kasa firmware moves from
-     * port 9999 to KLAP port 80.
+     * (via local UDP discovery + unified on-device IP remap cache) or when newer Kasa firmware moves
+     * from port 9999 to TP-Link KLAP (port 80 / UDP 20002).
      */
     suspend fun executeKasaUri(
         rawUri: String,
@@ -180,11 +183,13 @@ object KasaLanController {
         val (brightnessPct, colorTempKelvin) = LanDeviceIpCache.parseLightTuningParams(parsed.rawQuery)
         val port = KASA_PORT
         val cachedEntry = loadCachedHostMeta(context, originalHost)
+        val sharedCachedEntry = LanDeviceIpCache.load(context, "kasa", originalHost)
 
-        // 1. Try cached remapped IP first (if router previously changed this bulb's DHCP IP)
-        val cachedRemapIp = cachedEntry?.remappedIp?.takeIf {
+        // 1. Try cached remapped IP first (checking both Kasa cache and shared Saved Devices cache)
+        val cachedRemapIp = (cachedEntry?.remappedIp ?: sharedCachedEntry?.remappedIp)?.takeIf {
             it != originalHost && TapoLanController.isPrivateIpv4(it)
         }
+        var sawConnRefusedOnCached = false
         if (cachedRemapIp != null) {
             val remappedAttempt = runCatching {
                 executeDirectKasaCommand(
@@ -201,6 +206,8 @@ object KasaLanController {
                 saveCachedHostMeta(context, originalHost, cachedRemapIp, remappedResult.device)
                 return@withContext remappedResult.result
             }
+            sawConnRefusedOnCached = remappedAttempt.exceptionOrNull()?.message
+                ?.contains("ECONNREFUSED", ignoreCase = true) == true
         }
 
         // 2. Try the original IP written on the NFC tag
@@ -221,14 +228,15 @@ object KasaLanController {
             e
         }
 
-        // 3. Auto-recovery: scan local Wi-Fi UDP 9999 for DHCP IP change so physical NFC stickers keep working!
-        val isConnRefused = primaryError.message?.contains("ECONNREFUSED", ignoreCase = true) == true
+        // 3. Auto-recovery: multi-pass UDP 9999 scan for DHCP IP changes so physical NFC stickers keep working
+        val sawConnRefusedOnOriginal = primaryError.message?.contains("ECONNREFUSED", ignoreCase = true) == true
+        val isConnRefused = sawConnRefusedOnOriginal || sawConnRefusedOnCached
         onProgress?.invoke("Kasa IP changed — scanning Wi-Fi…")
-        val discovered = runCatching { discoverDevices(timeoutMs = 1500L) }.getOrDefault(emptyList())
+        val discovered = runCatching { discoverDevices(timeoutMs = 2400L) }.getOrDefault(emptyList())
         val matched = findBestMatchingDevice(
             discovered = discovered,
             expectedAliasHint = expectedAliasHint,
-            knownAlias = cachedEntry?.alias,
+            knownAlias = cachedEntry?.alias ?: sharedCachedEntry?.label,
             knownDeviceId = cachedEntry?.deviceId
         )
 
@@ -263,46 +271,122 @@ object KasaLanController {
             }
         }
 
-        // 4. If port 9999 was actively refused, check whether the bulb upgraded to TP-Link KLAP (port 80)
-        if (isConnRefused) {
-            val querySuffix = parsed.rawQuery?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+        // 4. TP-Link KLAP (UDP 20002 / port 80) fallback: newer Kasa bulbs (e.g. KL125/KL130 firmware
+        // updates) close port 9999 and only respond to KLAP. Always scan UDP 20002 when port 9999 fails.
+        val querySuffix = parsed.rawQuery?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+        val klapDevices = runCatching { TapoLanController.discoverDevices(timeoutMs = 1500L) }.getOrDefault(emptyList())
+        val klapTargetIp = selectKlapFallbackIp(
+            originalHost = originalHost,
+            cachedRemapIp = cachedRemapIp,
+            expectedAliasHint = expectedAliasHint ?: cachedEntry?.alias ?: sharedCachedEntry?.label,
+            knownModel = sharedCachedEntry?.model,
+            klapDevices = klapDevices,
+            sawConnRefusedOnOriginal = sawConnRefusedOnOriginal,
+            sawConnRefusedOnCached = sawConnRefusedOnCached
+        )
+
+        if (klapTargetIp != null) {
             if (tapoCredentials != null) {
-                DebugLogStore.i(LogCategory.EXECUTOR, "Trying TP-Link KLAP fallback on $originalHost after port 9999 refusal")
+                onProgress?.invoke("Trying TP-Link KLAP protocol…")
+                DebugLogStore.i(
+                    LogCategory.EXECUTOR,
+                    "Trying TP-Link KLAP fallback on $klapTargetIp after port 9999 failure"
+                )
                 val klapRes = TapoLanController.executeTapoUri(
-                    rawUri = "tapo://$originalHost/$actionSegment$querySuffix",
+                    rawUri = "tapo://$klapTargetIp/$actionSegment$querySuffix",
                     credentials = tapoCredentials,
                     expectedLabelHint = expectedAliasHint,
                     context = context,
                     onProgress = onProgress
                 )
                 if (klapRes.succeeded) {
+                    val matchedKlap = klapDevices.firstOrNull { it.ip == klapTargetIp }
+                    saveCachedHostMeta(
+                        context = context,
+                        originalHost = originalHost,
+                        resolvedIp = klapTargetIp,
+                        device = KasaDiscoveredDevice(
+                            ip = klapTargetIp,
+                            alias = expectedAliasHint?.ifBlank { null } ?: matchedKlap?.model ?: "Kasa KLAP",
+                            model = matchedKlap?.model ?: "KLAP",
+                            isBulb = true,
+                            isOn = null
+                        )
+                    )
                     return@withContext KasaCommandResult(true, "${klapRes.message} (KLAP fallback)")
                 }
-            } else {
-                val klapDevices = runCatching { TapoLanController.discoverDevices(timeoutMs = 1100L) }.getOrDefault(emptyList())
-                if (klapDevices.any { it.ip == originalHost }) {
-                    DebugLogStore.w(LogCategory.EXECUTOR, "Detected KLAP firmware on $originalHost (port 9999 closed)")
-                    return@withContext KasaCommandResult(
-                        false,
-                        "Kasa device at $originalHost uses newer KLAP firmware (port 9999 closed). Open Device Presets → TP-Link Tapo/Kasa KLAP to unlock with your TP-Link account."
-                    )
-                }
+            } else if (klapDevices.any { it.ip == klapTargetIp }) {
+                val matchedKlap = klapDevices.first { it.ip == klapTargetIp }
+                DebugLogStore.w(
+                    LogCategory.EXECUTOR,
+                    "Detected KLAP firmware (${matchedKlap.model}) on $klapTargetIp (port 9999 closed)"
+                )
+                return@withContext KasaCommandResult(
+                    false,
+                    "Found newer TP-Link KLAP device (${matchedKlap.model} @ $klapTargetIp) — port 9999 is closed on newer firmware. Open Device Presets → TP-Link Tapo/Kasa KLAP to sign in once and select it."
+                )
             }
         }
 
         DebugLogStore.e(LogCategory.EXECUTOR, "Kasa LAN command failed for $originalHost", throwable = primaryError)
         val hint = when {
+            klapDevices.isNotEmpty() -> {
+                val klapModels = klapDevices.take(3).joinToString { it.model }
+                "Kasa bulb at $originalHost wasn't found on port 9999, but newer TP-Link KLAP devices ($klapModels) replied on Wi-Fi — open Device Presets → TP-Link Tapo/Kasa KLAP and Scan Wi-Fi."
+            }
             discovered.isNotEmpty() -> {
                 val names = discovered.take(3).joinToString { it.alias }
-                "Kasa bulb at $originalHost didn't match ($names found on Wi-Fi) — open Device Presets → Scan Wi-Fi to re-select it."
+                "Kasa bulb at $originalHost didn't match ($names found on Wi-Fi) — verify the bulb is powered on at the wall switch, then open Device Presets → Scan Wi-Fi to re-select it."
             }
             primaryError is SocketTimeoutException ->
                 "Timed out reaching Kasa bulb at $originalHost — verify your phone is on the same Wi-Fi and the bulb has power."
             isConnRefused ->
-                "Connection refused by $originalHost:9999 (0 Kasa bulbs replied on Wi-Fi) — the bulb's IP may have changed, it may be powered off at the switch, or your phone may be on another Wi-Fi/VPN."
+                "Connection refused on port 9999 (0 matching Kasa bulbs replied on Wi-Fi) — the bulb's IP may have changed, it may be powered off at the switch, or it may use newer KLAP firmware."
             else -> "Kasa LAN error ($originalHost): ${primaryError.localizedMessage ?: primaryError::class.java.simpleName}"
         }
         KasaCommandResult(false, hint)
+    }
+
+    /**
+     * Pure-Kotlin selector that picks the safest private IPv4 target for TP-Link KLAP fallback
+     * when legacy Kasa port 9999 fails. Rejects all non-private IPs.
+     */
+    internal fun selectKlapFallbackIp(
+        originalHost: String,
+        cachedRemapIp: String?,
+        expectedAliasHint: String?,
+        knownModel: String?,
+        klapDevices: List<TapoDiscoveredDevice>,
+        sawConnRefusedOnOriginal: Boolean = false,
+        sawConnRefusedOnCached: Boolean = false
+    ): String? {
+        val privateKlap = klapDevices.filter { TapoLanController.isPrivateIpv4(it.ip) }
+        if (TapoLanController.isPrivateIpv4(originalHost) && privateKlap.any { it.ip == originalHost }) {
+            return originalHost
+        }
+        if (!cachedRemapIp.isNullOrBlank() &&
+            TapoLanController.isPrivateIpv4(cachedRemapIp) &&
+            privateKlap.any { it.ip == cachedRemapIp }
+        ) {
+            return cachedRemapIp
+        }
+        val matched = TapoLanController.findBestMatchingTapoDevice(
+            discovered = privateKlap,
+            expectedModelOrLabelHint = expectedAliasHint,
+            knownModel = knownModel
+        )
+        if (matched != null && TapoLanController.isPrivateIpv4(matched.ip)) {
+            return matched.ip
+        }
+        if (privateKlap.isEmpty()) {
+            if (sawConnRefusedOnOriginal && TapoLanController.isPrivateIpv4(originalHost)) {
+                return originalHost
+            }
+            if (sawConnRefusedOnCached && !cachedRemapIp.isNullOrBlank() && TapoLanController.isPrivateIpv4(cachedRemapIp)) {
+                return cachedRemapIp
+            }
+        }
+        return null
     }
 
     private data class DirectKasaExecution(
@@ -429,6 +513,14 @@ object KasaLanController {
             device?.alias?.takeIf { it.isNotBlank() }?.let { putString("alias:$originalHost", it) }
             device?.deviceId?.takeIf { it.isNotBlank() }?.let { putString("devId:$originalHost", it) }
         }.apply()
+        LanDeviceIpCache.save(
+            context = appCtx,
+            deviceKind = "kasa",
+            originalHost = originalHost,
+            resolvedIp = resolvedIp,
+            label = device?.alias,
+            model = device?.model
+        )
     }
 
     /**

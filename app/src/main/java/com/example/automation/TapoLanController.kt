@@ -115,17 +115,19 @@ object TapoLanController {
             try {
                 socket = DatagramSocket().apply {
                     broadcast = true
-                    soTimeout = 350
+                    soTimeout = 300
                 }
                 val targets = collectBroadcastAddresses()
-                repeat(2) {
+                val passes = 3
+                val passWindowMs = (timeoutMs / passes).coerceAtLeast(350L)
+                repeat(passes) {
                     for (addr in targets) {
                         try {
                             socket.send(DatagramPacket(probe, probe.size, addr, DISCOVERY_PORT))
                         } catch (_: Exception) {
                         }
                     }
-                    val deadline = System.currentTimeMillis() + (timeoutMs / 2)
+                    val deadline = System.currentTimeMillis() + passWindowMs
                     val buffer = ByteArray(4096)
                     while (System.currentTimeMillis() < deadline) {
                         val packet = DatagramPacket(buffer, buffer.size)
@@ -137,7 +139,7 @@ object TapoLanController {
                                 found[device.ip] = device
                             }
                         } catch (_: SocketTimeoutException) {
-                            break
+                            // Wait through the full pass window so sleeping bulbs can reply.
                         }
                     }
                 }

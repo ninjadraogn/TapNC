@@ -93,6 +93,8 @@ import com.example.data.RoutineActionData
 import com.example.ui.components.HelpInfoButton
 import com.example.ui.components.tapFlowInputColors
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -131,6 +133,7 @@ fun SmartLightPresetDialog(
     var scanningKasa by remember { mutableStateOf(false) }
     var kasaScanDone by remember { mutableStateOf(false) }
     var discoveredKasa by remember { mutableStateOf<List<KasaDiscoveredDevice>>(emptyList()) }
+    var discoveredKasaKlap by remember { mutableStateOf<List<TapoDiscoveredDevice>>(emptyList()) }
 
     // TP-Link Tapo local LAN discovery, IP, and on-device encrypted credentials
     val savedTapoCreds = remember { tapoStore.loadCredentials() }
@@ -868,7 +871,7 @@ fun SmartLightPresetDialog(
                     }
                 }
 
-                // TP-Link Kasa Instant Local Wi-Fi Auto-Discovery
+                // TP-Link Kasa Instant Local Wi-Fi Auto-Discovery (UDP 9999 + newer KLAP UDP 20002)
                 if (platform == SmartLightPlatform.TPLINK_KASA) {
                     Button(
                         onClick = {
@@ -876,13 +879,19 @@ fun SmartLightPresetDialog(
                             kasaScanDone = false
                             testResult = null
                             scope.launch {
-                                val devices = KasaLanController.discoverDevices()
-                                discoveredKasa = devices
+                                val (kasaDevs, klapDevs) = coroutineScope {
+                                    val kasaJob = async { KasaLanController.discoverDevices() }
+                                    val klapJob = async { TapoLanController.discoverDevices(timeoutMs = 1800L) }
+                                    kasaJob.await() to klapJob.await()
+                                }
+                                discoveredKasa = kasaDevs
+                                val kasaIps = kasaDevs.map { it.ip }.toSet()
+                                discoveredKasaKlap = klapDevs.filterNot { it.ip in kasaIps }
                                 scanningKasa = false
                                 kasaScanDone = true
-                                if (devices.size == 1 && kasaIp.isBlank()) {
-                                    kasaIp = devices.first().ip
-                                    label = devices.first().alias
+                                if (kasaDevs.size == 1 && kasaIp.isBlank()) {
+                                    kasaIp = kasaDevs.first().ip
+                                    label = kasaDevs.first().alias
                                 }
                             }
                         },
@@ -959,9 +968,66 @@ fun SmartLightPresetDialog(
                                 }
                             }
                         }
-                    } else if (kasaScanDone) {
+                    }
+
+                    if (discoveredKasaKlap.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Newer Kasa / Tapo KLAP devices on Wi-Fi (tap to switch to KLAP):",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            discoveredKasaKlap.forEach { dev ->
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable {
+                                            platform = SmartLightPlatform.TPLINK_TAPO
+                                            tapoIp = dev.ip
+                                            discoveredTapo = discoveredKasaKlap
+                                            tapoScanDone = true
+                                            if (label.isBlank() || label == "Bedroom Light") {
+                                                label = dev.model
+                                            }
+                                            testResult = null
+                                            onDeviceSaved(label.ifBlank { dev.model }, SmartLightPlatform.TPLINK_TAPO, dev.ip, dev.model)
+                                        }
+                                        .testTag("kasa_klap_device_${dev.ip}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${dev.model} (KLAP)",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "${dev.ip} • Tap to use KLAP",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.Lock,
+                                            contentDescription = "KLAP protocol",
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (kasaScanDone && discoveredKasa.isEmpty()) {
                         Text(
-                            text = "No Kasa bulbs replied to UDP broadcast. Make sure your phone is on the same Wi-Fi network as your KL125 bulb, or enter its IP manually from the Kasa app (Device Settings → Device Info).",
+                            text = "No Kasa bulbs replied to UDP broadcast. Make sure your phone is on the same Wi-Fi network as your bulb and the wall switch is ON, or enter its IP manually from the Kasa app (Device Settings → Device Info).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.tertiary
                         )
